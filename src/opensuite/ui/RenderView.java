@@ -178,10 +178,7 @@ final class RenderView extends JPanel {
     private void picture(RenderBrowser.Shot shot) {
         picture.set(shot.image, shot.scale);
         pictureScroll.getViewport().setViewPosition(new java.awt.Point(0, 0));
-        String says = null;
-        if (!shot.scripts) says = "Scripts were not run: the browser is running without its sandbox.";
-        if (shot.cut) says = (says == null ? "" : says + " ") + "The page is longer than is drawn here.";
-        note(says);
+        note(shot.cut ? "The page is longer than is drawn here." : null);
         cards.show(body, PICTURE);
     }
 

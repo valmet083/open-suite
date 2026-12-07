@@ -68,9 +68,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * debugging socket on this machine, and a page's request to that port is
  * refused.
  *
- * <p>Scripts run as they do in a browser, in the browser's sandbox. Where the
- * browser is run without its sandbox (Settings > Tools > Browser), scripts
- * are switched off.
+ * <p>Scripts run as they do in a browser, with additional requests off or on.
+ * Where the system does not permit the browser's sandbox, the browser is not
+ * started until Settings > Tools > Browser allows it to run without one.
  */
 public final class RenderBrowser {
     private RenderBrowser() {}
@@ -109,12 +109,10 @@ public final class RenderBrowser {
         public final BufferedImage image;
         /** Screen dots to a CSS pixel in {@link #image}. */
         public final double scale;
-        /** Whether the page's scripts were run. */
-        public final boolean scripts;
         /** Whether the page was longer than the picture. */
         public final boolean cut;
-        Shot(BufferedImage image, double scale, boolean scripts, boolean cut) {
-            this.image = image; this.scale = scale; this.scripts = scripts; this.cut = cut;
+        Shot(BufferedImage image, double scale, boolean cut) {
+            this.image = image; this.scale = scale; this.cut = cut;
         }
     }
 
@@ -360,7 +358,6 @@ public final class RenderBrowser {
         Path profile;
         ServerSocket sink;
         File said;
-        boolean scripts;
         int ownPort;
         final AtomicInteger ids = new AtomicInteger();
         final Map<Integer, CompletableFuture<JsonValue>> asked = new ConcurrentHashMap<>();
@@ -464,7 +461,6 @@ public final class RenderBrowser {
         if (!noSandbox && !EmbeddedBrowser.sandboxWorks()) throw new Unavailable("The system does not permit the browser's sandbox.", true);
         Running r = new Running();
         r.startedWith = with;
-        r.scripts = !noSandbox;
         try {
             r.sink = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
             Thread closer = new Thread(() -> refuseAll(r.sink), "opensuite-render-sink");
@@ -481,8 +477,6 @@ public final class RenderBrowser {
             reader.start();
             // The first answer shows the browser is up and listening.
             ask(r, null, "Browser.getVersion", "{}", 20_000);
-            // A system's own launcher can take the sandbox away without being asked to. Scripts run only inside it.
-            if (r.scripts && withoutSandbox(r.process.toHandle().info().arguments().map(List::of).orElse(List.of()))) r.scripts = false;
         } catch (Exception e) {
             String text = "";
             try { if (r.said != null) text = Files.readString(r.said.toPath(), StandardCharsets.ISO_8859_1); } catch (IOException ignored) { }
@@ -492,7 +486,7 @@ public final class RenderBrowser {
             throw new Unavailable(sandbox ? "The system does not permit the browser's sandbox." : "The browser could not be started.", sandbox);
         }
         Debug.log("render browser started, controlled over " + (r.ownPort > 0 ? "its socket on port " + r.ownPort : "pipes")
-                + (r.scripts ? "" : ", without its sandbox and so without scripts"));
+                + (noSandbox ? ", without its sandbox" : ""));
         running = r;
         return r;
     }
@@ -539,12 +533,6 @@ public final class RenderBrowser {
         }
         if (Os.MAC) cmd.add("--use-mock-keychain");
         return cmd;
-    }
-
-    /** Whether a browser's own arguments, as the system reports them once it is running, say it has no sandbox. */
-    static boolean withoutSandbox(List<String> arguments) {
-        for (String a : arguments) if (a.equals("--no-sandbox") || a.equals("--disable-sandbox")) return true;
-        return false;
     }
 
     private static void refuseAll(ServerSocket sink) {
@@ -868,7 +856,6 @@ public final class RenderBrowser {
             ask(r, j.session, "Page.enable", "{}");
             // Every request, of every kind, stops here before it is sent.
             ask(r, j.session, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}");
-            if (!r.scripts) ask(r, j.session, "Emulation.setScriptExecutionDisabled", "{\"value\":true}");
             ask(r, j.session, "Emulation.setDeviceMetricsOverride", "{\"width\":" + page.width + ",\"height\":" + page.height
                     + ",\"deviceScaleFactor\":" + page.scale + ",\"mobile\":false}");
             JsonValue went = ask(r, j.session, "Page.navigate", "{\"url\":\"" + Cdp.jsonEscape(page.url) + "\"}", loadMs);
@@ -902,7 +889,7 @@ public final class RenderBrowser {
             if (image == null) throw new IOException("the browser's picture could not be read");
             if (Debug.enabled()) Debug.log("rendered " + page.url + " in " + (System.currentTimeMillis() - began) + " ms, " + image.getWidth() + "x" + image.getHeight()
                     + ", additional requests " + (page.fetch ? "on (" + Math.min(j.requests.get(), MAX_REQUESTS) + " fetched)" : "off"));
-            return new Shot(image, page.scale, r.scripts, cut);
+            return new Shot(image, page.scale, cut);
         } finally {
             j.done = true;
             r.job = null;

@@ -164,11 +164,6 @@ public final class RenderBrowserTest {
             Expect.isFalse(cmd.contains("--no-sandbox"), "in its sandbox unless the setting says otherwise");
             for (String a : cmd) Expect.isFalse(a.startsWith("--remote-debugging-port"), "no control port unless the pipes cannot be had");
         });
-        Harness.test("a browser whose launcher took its sandbox away is known by its own arguments", () -> {
-            Expect.isTrue(RenderBrowser.withoutSandbox(List.of("--headless=new", "--no-sandbox", "--remote-debugging-pipe")), "a launcher added the switch");
-            Expect.isFalse(RenderBrowser.withoutSandbox(List.of("--headless=new", "--remote-debugging-pipe")), "the arguments it was given");
-            Expect.isFalse(RenderBrowser.withoutSandbox(List.of()), "arguments the system does not report");
-        });
     }
 
     // ---- pages drawn for real ----
@@ -248,13 +243,13 @@ public final class RenderBrowserTest {
     private static String box(String id) {
         return "<div id='" + id + "' style='position:absolute;left:0;top:" + ROW.get(id) + "px;width:100px;height:40px'></div>";
     }
-    private static final Map<String, Integer> ROW = Map.of("inline", 0, "css", 50, "img", 100, "script", 150, "fetch", 200, "frame", 250, "file", 300, "jar", 350, "hop", 400);
+    private static final Map<String, Integer> ROW = Map.of("inline", 0, "css", 50, "img", 100, "script", 150, "fetch", 200, "frame", 250, "file", 300, "jar", 350, "hop", 400, "js", 450);
     private static String at(RenderBrowser.Shot shot, String id) { return colour(shot, 20, ROW.get(id) + 20); }
 
     private static void drawn() {
         Settings settings = new Settings();
         // Where the system does not permit the browser's sandbox (a container, root), the browser is not started
-        // until the setting allows it, and the pages are then drawn without scripts.
+        // until the setting allows it.
         boolean[] noSandbox = { false };
         try { RenderBrowser.render(new RenderBrowser.Page("http://app.example/", html("<p>x"), 400, 300, 1, false), settings); }
         catch (RenderBrowser.Unavailable e) {
@@ -266,7 +261,6 @@ public final class RenderBrowserTest {
                     Expect.isFalse(RenderBrowser.open(), "no browser was left running"));
             settings.setBool(BrowserFlags.NO_SANDBOX, true);
         }
-        boolean scripts = !noSandbox[0];
         File local;
         try {
             local = File.createTempFile("render-local", ".css");
@@ -288,13 +282,13 @@ public final class RenderBrowserTest {
                     + "<link rel=stylesheet href='" + local.toURI() + "'>"
                     + "<link rel=stylesheet href='jar:" + server.at("/x.jar") + "!/a.css'></head><body style='margin:0;background:#fff'>"
                     + "<div style='position:absolute;left:0;top:0;width:100px;height:40px;background:rgb(0,0,255)'></div>"
-                    + box("css") + box("script") + box("fetch") + box("file") + box("jar") + box("hop")
+                    + box("css") + box("script") + box("fetch") + box("file") + box("jar") + box("hop") + box("js")
                     + "<img src='/i.svg' style='position:absolute;left:0;top:100px'>"
                     + "<img src='" + local.toURI() + "' style='position:absolute;left:200px;top:300px'>"
                     + "<img src='jar:" + server.at("/x.jar") + "!/a.png' style='position:absolute;left:200px;top:350px'>"
                     + "<iframe src='/frame' style='position:absolute;left:0;top:250px;width:100px;height:40px;border:0'></iframe>"
                     + "<object data='/frame' style='position:absolute;left:200px;top:250px;width:100px;height:40px'></object>"
-                    + "<script src='/a.js'></script><script>new Image().src='/inline-script.png'</script>"
+                    + "<script src='/a.js'></script><script>document.getElementById('js').style.background='rgb(0,128,0)';new Image().src='/inline-script.png'</script>"
                     + "<a href='/ping-target' ping='/ping'>x</a></body></html>";
             HttpMessage response = html(page);
             String url = server.at("/app/page?x=1");
@@ -306,8 +300,9 @@ public final class RenderBrowserTest {
                 Expect.equal(at(shot, "css"), WHITE, "its stylesheet is not applied");
                 Expect.equal(at(shot, "img"), WHITE, "nor its image shown");
                 Expect.equal(at(shot, "frame"), WHITE, "nor its frame");
+                Expect.equal(at(shot, "js"), GREEN, "its own script runs, as in a browser");
+                Expect.equal(at(shot, "script"), WHITE, "a script it names is not fetched, so does not");
                 Expect.equal(server.seen.toString(), "[]", "the server is sent nothing");
-                Expect.equal(shot.scripts, scripts, "scripts run only inside the sandbox");
             });
 
             Harness.test("with additional requests on, what the page names is fetched by the suite, over http only", () -> {
@@ -327,15 +322,11 @@ public final class RenderBrowserTest {
                 Expect.isFalse(server.seen.contains("/ping"), "no ping is sent: " + server.seen);
                 Expect.isFalse(server.seen.contains("/favicon.ico"), "the page's icon is not asked for: " + server.seen);
                 Expect.isFalse(server.seen.contains("/prefetched"), "nor a page fetched ahead of need: " + server.seen);
-                Expect.equal(server.seen.contains("/a.js"), scripts, "a script is fetched only when scripts run: " + server.seen);
-                if (scripts) {
-                    Expect.equal(at(shot, "script"), GREEN, "the script ran");
-                    Expect.equal(at(shot, "fetch"), GREEN, "and what it fetched came back to it");
-                    Expect.isTrue(server.seen.contains("/data") && server.seen.contains("/inline-script.png"), "its requests went by the suite: " + server.seen);
-                } else {
-                    Expect.equal(at(shot, "script"), WHITE, "no script ran");
-                    Expect.isFalse(server.seen.contains("/data") || server.seen.contains("/inline-script.png"), "so none asked for anything: " + server.seen);
-                }
+                Expect.equal(at(shot, "js"), GREEN, "the page's own script ran");
+                Expect.equal(at(shot, "script"), GREEN, "as did the script it names, once fetched");
+                Expect.equal(at(shot, "fetch"), GREEN, "and what that fetched came back to it");
+                Expect.isTrue(server.seen.contains("/a.js") && server.seen.contains("/data") && server.seen.contains("/inline-script.png"),
+                        "what scripts ask for goes by the suite: " + server.seen);
             });
 
             Harness.test("an https page is drawn from the stored response without a connection", () -> {
@@ -373,7 +364,7 @@ public final class RenderBrowserTest {
                 Expect.isTrue(RenderBrowser.open(), "the browser is still there");
             });
 
-            if (scripts) Harness.test("what a script opens outside the page's own requests reaches nothing", () -> {
+            Harness.test("what a script opens outside the page's own requests reaches nothing", () -> {
                 server.seen.clear();
                 server.page("/w.js", "application/javascript", "fetch('/from-worker').catch(()=>{});");
                 String sockets = "<body style='margin:0;background:#fff'><div id=done style='position:absolute;left:0;top:0;width:100px;height:40px'></div><script>"
@@ -393,7 +384,7 @@ public final class RenderBrowserTest {
                 }
             });
 
-            if (scripts) Harness.test("a script that never ends does not take the browser with it", () -> {
+            Harness.test("a script that never ends does not take the browser with it", () -> {
                 RenderBrowser.loadMs = 1_500;
                 RenderBrowser.settleMs = 300;
                 RenderBrowser.Unavailable why = null;
