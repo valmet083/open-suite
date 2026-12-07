@@ -270,7 +270,7 @@ public class MessageEditor extends JPanel {
         rawScroll.setRowHeaderView(new LineGutter(rawArea));
         prettyView = prettyScroll;
         rawView = rawScroll;
-        renderView = Ui.scroll(renderPane);
+        renderView = new RenderView(renderPane, this::renderHtml);
         applyViewSettings();
         // Hotkeys reach the context menu's items from wherever in the editor the focus is.
         java.util.function.Supplier<JPopupMenu> menuForHotkeys = this::buildMenu;
@@ -1172,7 +1172,8 @@ public class MessageEditor extends JPanel {
 
     private Component prettyScroll() { return prettyView; }
 
-    private JScrollPane prettyView, rawView, renderView;
+    private JScrollPane prettyView, rawView;
+    private RenderView renderView;
     private boolean rebuildingViews;
     private String viewSignature;
     private final java.util.Map<String, PartsView> partsViews = new java.util.HashMap<>();
@@ -1320,13 +1321,15 @@ public class MessageEditor extends JPanel {
         if (!WATCHED.add(st)) return;
         st.addListener(key -> {
             if (key == null || !(key.startsWith("editor.request.") || key.startsWith("editor.response.")
-                    || key.startsWith("inspector.") || key.startsWith("sidepanel."))) return;
+                    || key.startsWith("inspector.") || key.startsWith("sidepanel.")
+                    || key.equals("render.allowHttp") || key.startsWith("browser."))) return;
             SwingUtilities.invokeLater(() -> {
                 List<MessageEditor> all;
                 synchronized (LIVE) { all = new ArrayList<>(LIVE); }
                 for (MessageEditor ed : all) {
                     if (ed.settings() != st) continue;
                     if (key.startsWith("editor.")) ed.applyViewSettings();
+                    else if (key.startsWith("render.") || key.startsWith("browser.")) ed.showRender();
                     else if (key.startsWith("inspector.")) ed.inspector.rebuild();
                     else ed.placeDock();
                 }
@@ -1457,10 +1460,17 @@ public class MessageEditor extends JPanel {
         inspector.rebuild();
         for (Runnable r : messageListeners) r.run();
         applyHideWhenEmpty();
-        if ((flags & RESPONSE) != 0 && views.getSelectedIndex() == views.indexOfTab("Render")) renderHtml();
+        showRender();
         updateSelectionLabel();
     }
 
+    /** The Render view draws the response while it is the view looked at, and keeps nothing of it otherwise. */
+    private void showRender() {
+        if ((flags & RESPONSE) != 0 && views.getSelectedComponent() == renderView) renderView.show(settings(), service, relatedRequest, message);
+        else renderView.clear();
+    }
+
+    /** The response as the text pane shows it, for when there is no browser to draw it: markup only, nothing fetched. */
     private void renderHtml() {
         try {
             String body = message.bodyText();
