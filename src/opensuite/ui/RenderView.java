@@ -144,7 +144,7 @@ final class RenderView extends JPanel {
         int width = body.getWidth() - pictureScroll.getVerticalScrollBar().getPreferredSize().width, height = body.getHeight();
         if (width <= 0 || height <= 0) { SwingUtilities.invokeLater(() -> { if (shown == null && body.getWidth() > 0) refresh(); }); return; }
         if (response.body().length == 0 || response.body().length > MAX_BODY) { plain(null); return; }
-        boolean fetch = settings != null && settings.getBool("render.allowHttp", false);
+        boolean fetch = settings != null && settings.getBool("render.allowHttp", true);
         boolean noSandbox = settings != null && settings.getBool(BrowserFlags.NO_SANDBOX, false);
         double scale = scale();
         String key = System.identityHashCode(response) + "|" + response.length() + "|" + System.identityHashCode(request) + "|" + service
