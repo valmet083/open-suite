@@ -178,15 +178,23 @@ public final class RenderBrowserTest {
             Expect.isTrue(json.contains("\"name\":\"X-Ok\""), "the rest is kept");
         });
         Harness.test("the suite's request for a resource is its own, and says nothing a page chose", () -> {
-            HttpMessage m = RenderBrowser.request(RenderBrowser.Address.parse("http://app.example:8080/s.css?v=1"), "Browser/1");
+            Map<String, String> sent = new LinkedHashMap<>();
+            sent.put("Sec-Ch-Ua-Platform", "\"Linux\"");
+            sent.put("X-Page", "chosen by the page");
+            sent.put("sec-ch-ua", "\"Chromium\";v=\"1\"");
+            sent.put("Sec-Ch-Ua-Mobile", "?0\r\nInjected: 1");
+            Map<String, String> hints = RenderBrowser.hints(sent);
+            Expect.equal(hints.toString(), "{Sec-Ch-Ua=\"Chromium\";v=\"1\", Sec-Ch-Ua-Platform=\"Linux\"}", "of a browser's own request, only how it names its make is taken");
+            HttpMessage m = RenderBrowser.request(RenderBrowser.Address.parse("http://app.example:8080/s.css?v=1"), "Browser/1", hints);
             String text = new String(m.raw(), StandardCharsets.ISO_8859_1);
-            Expect.equal(text, "GET /s.css?v=1 HTTP/1.1\r\nHost: app.example:8080\r\nCache-Control: max-age=0\r\nAccept-Language: en-US;q=0.9,en;q=0.8\r\nUser-Agent: Browser/1\r\n"
+            Expect.equal(text, "GET /s.css?v=1 HTTP/1.1\r\nHost: app.example:8080\r\nCache-Control: max-age=0\r\nSec-Ch-Ua: \"Chromium\";v=\"1\"\r\nSec-Ch-Ua-Platform: \"Linux\"\r\n"
+                    + "Accept-Language: en-US;q=0.9,en;q=0.8\r\nUser-Agent: Browser/1\r\n"
                     + "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n"
                     + "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
                     "a GET of the address with the same headers every time, and no body");
-            String odd = new String(RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/"), "Browser/1\r\nInjected: 1").raw(), StandardCharsets.ISO_8859_1);
+            String odd = new String(RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/"), "Browser/1\r\nInjected: 1", Map.of("X\r\nInjected", "1")).raw(), StandardCharsets.ISO_8859_1);
             Expect.isFalse(odd.contains("Injected") || odd.contains("User-Agent"), "a name for the browser that would add a line is left out");
-            Expect.isTrue(new String(RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/"), null).raw(), StandardCharsets.ISO_8859_1)
+            Expect.isTrue(new String(RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/"), null, null).raw(), StandardCharsets.ISO_8859_1)
                     .startsWith("GET / HTTP/1.1\r\nHost: app.example\r\n"), "with nothing known of the browser it is still a request");
         });
         Harness.test("where a response sends its reader on to is worked out from where it was asked for", () -> {
@@ -203,7 +211,12 @@ public final class RenderBrowserTest {
             Expect.isNull(RenderBrowser.moved(at, answer.apply(302, null)), "nor a redirect that does not say where");
         });
         Harness.test("the browser is started with no way out but through the suite", () -> {
-            List<String> cmd = RenderBrowser.command("/opt/browser", java.nio.file.Path.of("/tmp/p"), 4321, null);
+            List<String> cmd = RenderBrowser.command("/opt/browser", java.nio.file.Path.of("/tmp/p"), 4321, null, null);
+            for (String a : cmd) Expect.isFalse(a.startsWith("--user-agent"), "until it has said what it calls itself, it is not told what to");
+            Expect.equal(RenderBrowser.withWindow("Mozilla/5.0 (X11) HeadlessChrome/1.0.0.0 Safari/537.36"), "Mozilla/5.0 (X11) Chrome/1.0.0.0 Safari/537.36", "then it is the same name without the word for having no window");
+            Expect.isNull(RenderBrowser.withWindow("Mozilla\r\n--no-sandbox"), "and a name that is not one line is no name");
+            Expect.isTrue(RenderBrowser.command("/opt/browser", java.nio.file.Path.of("/tmp/p"), 4321, null, "Mozilla/5.0 (X11) Chrome/1.0.0.0").contains("--user-agent=Mozilla/5.0 (X11) Chrome/1.0.0.0"),
+                    "given to it as it starts");
             Expect.isTrue(cmd.contains("--proxy-server=http://127.0.0.1:4321"), "its proxy is a port of this process");
             Expect.isTrue(cmd.contains("--proxy-bypass-list=<-loopback>"), "for this machine's addresses too");
             Expect.isTrue(cmd.contains("--host-resolver-rules=MAP * ~NOTFOUND"), "and it resolves no name");
@@ -390,16 +403,17 @@ public final class RenderBrowserTest {
                 HttpMessage sets = new HttpMessage(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: fromheader=1; Path=/\r\n\r\n"
                         + "<body style='margin:0;background:#fff'><div id=c style='position:absolute;left:0;top:0;width:100px;height:40px'></div>"
                         + "<script>document.cookie='fromscript=1; path=/';"
-                        + "if(document.cookie.indexOf('fromscript=1')>=0)document.getElementById('c').style.background='rgb(0,128,0)';"
+                        + "if(document.cookie.indexOf('fromscript=1')>=0&&navigator.userAgent.indexOf('Headless')<0&&navigator.userAgent.indexOf('Chrome/')>0)document.getElementById('c').style.background='rgb(0,128,0)';"
                         + "var i=new Image();i.src='/after-cookie.png';document.body.appendChild(i);try{new Worker('/w2.js')}catch(e){}</script>").getBytes(StandardCharsets.ISO_8859_1));
                 RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, sets, 400, 1, true), settings);
-                Expect.equal(colour(shot, 20, 20), GREEN, "the page has its cookies, as in a browser");
+                Expect.equal(colour(shot, 20, 20), GREEN, "the page has its cookies, and its scripts are told of a browser with a window");
                 String head = server.heads.get("/after-cookie.png");
                 Expect.notNull(head, "what it then asks for is fetched: " + server.seen);
                 String lower = head == null ? "" : head.toLowerCase(java.util.Locale.ROOT);
                 Expect.isFalse(lower.contains("\ncookie:"), "without a cookie: " + head);
                 Expect.isFalse(lower.contains("\nreferer:"), "and without the page's address: " + head);
                 Expect.isTrue(lower.contains("\nuser-agent:") && !lower.contains("headless"), "as a browser with a window would ask: " + head);
+                Expect.isTrue(lower.contains("\nsec-ch-ua: ") && lower.contains("\nsec-ch-ua-mobile: ") && lower.contains("\nsec-ch-ua-platform: "), "naming its make as the browser itself does: " + head);
                 String worker = server.heads.get("/w2.js");
                 Expect.isTrue(worker != null && worker.toLowerCase(java.util.Locale.ROOT).contains("\nuser-agent: mozilla"), "a worker's script included: " + worker);
             });

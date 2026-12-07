@@ -397,12 +397,16 @@ public final class RenderBrowser {
      * page chose, so that a page decides which address is fetched and no more.
      *
      * @param userAgent  what the browser calls itself, or null
+     * @param hints      what else it says of itself to a site it trusts, header by header; may be null
      */
-    static HttpMessage request(Address a, String userAgent) {
+    static HttpMessage request(Address a, String userAgent, Map<String, String> hints) {
         StringBuilder b = new StringBuilder();
         b.append("GET ").append(a.target).append(" HTTP/1.1\r\n");
         b.append("Host: ").append(a.hostHeader()).append("\r\n");
         b.append("Cache-Control: max-age=0\r\n");
+        if (hints != null) for (Map.Entry<String, String> h : hints.entrySet()) {
+            if (token(h.getKey()) && h.getValue() != null && plain(h.getValue())) b.append(h.getKey()).append(": ").append(h.getValue()).append("\r\n");
+        }
         b.append("Accept-Language: en-US;q=0.9,en;q=0.8\r\n");
         if (userAgent != null && plain(userAgent)) b.append("User-Agent: ").append(userAgent).append("\r\n");
         b.append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n");
@@ -438,7 +442,7 @@ public final class RenderBrowser {
      * first was, and only the last response is kept, at its own address.
      * Null when nothing came of it.
      */
-    static HttpMessage fetched(String url, String userAgent, int ownPort) {
+    static HttpMessage fetched(String url, String userAgent, Map<String, String> hints, int ownPort) {
         String at = url;
         for (int hop = 0; hop <= MAX_HOPS; hop++) {
             if (hop > 0 && verdict(at, "Other", false, true, ownPort) != Verdict.FETCH) return null;
@@ -449,7 +453,7 @@ public final class RenderBrowser {
             opt.connectTimeoutMs = opt.connectTimeoutMs <= 0 ? 10_000 : Math.min(opt.connectTimeoutMs, 10_000);
             opt.readTimeoutMs = opt.readTimeoutMs <= 0 ? 15_000 : Math.min(opt.readTimeoutMs, 15_000);
             opt.followRedirects = false;   // followed here, so that each address is asked about
-            HttpClient.Result got = new HttpClient().send(a.service(), request(a, userAgent), opt);
+            HttpClient.Result got = new HttpClient().send(a.service(), request(a, userAgent, hints), opt);
             if (!got.ok()) return null;
             String next = moved(at, got.response);
             if (next == null) {
@@ -481,6 +485,13 @@ public final class RenderBrowser {
         int ownPort;
         /** What the browser calls itself, less the word that says it has no window: a page is shown as a browser with one would be sent it. */
         volatile String userAgent;
+        /** What it says of its make to a site it trusts, which the suite's requests say for it everywhere. */
+        volatile Map<String, String> hints = Map.of();
+        /** What it called itself when asked, as started. */
+        String reported;
+        /** The page opened to hear what the browser says of itself, and where what it sent is put. */
+        volatile String asking;
+        final CompletableFuture<JsonValue> told = new CompletableFuture<>();
         final AtomicInteger ids = new AtomicInteger();
         final Map<Integer, CompletableFuture<JsonValue>> asked = new ConcurrentHashMap<>();
         /** The pages open now, by each session that speaks for one (its own, and its workers') and by browsing context. */
@@ -595,6 +606,84 @@ public final class RenderBrowser {
         String binary = EmbeddedBrowser.findBinary();
         if (binary == null) throw new Unavailable(EmbeddedBrowser.NO_BROWSER, false);
         if (!noSandbox && !EmbeddedBrowser.sandboxWorks()) throw new Unavailable("The system does not permit the browser's sandbox.", true);
+        // What the browser calls itself is given to it as it starts, so the first time it is started twice:
+        // once to ask, and again without the word that says it has no window.
+        Identity who = KNOWN.get(binary);
+        Running r = launched(binary, settings, with, noSandbox, who == null ? null : who.userAgent);
+        if (who == null) {
+            who = identity(r);
+            KNOWN.put(binary, who);
+            if (who.userAgent != null && !who.userAgent.equals(r.reported)) {
+                close(r);
+                r = launched(binary, settings, with, noSandbox, who.userAgent);
+            }
+        }
+        r.userAgent = who.userAgent;
+        r.hints = who.hints;
+        Debug.log("render browser started, controlled over " + (r.ownPort > 0 ? "its socket on port " + r.ownPort : "pipes")
+                + (noSandbox ? ", without its sandbox" : ""));
+        running = r;
+        return r;
+    }
+
+    /** What a browser says of itself, learnt from it the first time it is started. */
+    static final class Identity {
+        /** What it calls itself, less the word that says it has no window; null when it did not say. */
+        final String userAgent;
+        /** The headers in which it names its make to a site it trusts. */
+        final Map<String, String> hints;
+        Identity(String userAgent, Map<String, String> hints) { this.userAgent = userAgent; this.hints = hints; }
+    }
+
+    private static final Map<String, Identity> KNOWN = new ConcurrentHashMap<>();
+    private static final String[] HINTS = { "Sec-Ch-Ua", "Sec-Ch-Ua-Mobile", "Sec-Ch-Ua-Platform" };
+
+    /** The name a browser gave, as a browser with a window would give it. */
+    static String withWindow(String agent) {
+        return agent == null || !plain(agent) ? null : agent.replace("HeadlessChrome/", "Chrome/");
+    }
+
+    /** The headers of a request in which a browser names its make, in the order it is asked about them. */
+    static Map<String, String> hints(Map<String, String> headers) {
+        Map<String, String> out = new java.util.LinkedHashMap<>();
+        for (String want : HINTS) for (Map.Entry<String, String> h : headers.entrySet()) {
+            if (h.getKey().equalsIgnoreCase(want) && h.getValue() != null && plain(h.getValue())) { out.put(want, h.getValue()); break; }
+        }
+        return out;
+    }
+
+    /**
+     * Ask a browser that has just started what it says of itself. Its name
+     * it gives when asked. Its make it tells only a site it trusts, so a
+     * page is sent to an https address that does not exist, and the request
+     * is read and refused before anything is sent.
+     */
+    private static Identity identity(Running r) {
+        Map<String, String> hints = Map.of();
+        String target = null;
+        try {
+            target = text(ask(r, null, "Target.createTarget", "{\"url\":\"about:blank\"}", 10_000).get("targetId"));
+            String session = text(ask(r, null, "Target.attachToTarget", "{\"targetId\":\"" + Cdp.jsonEscape(target) + "\",\"flatten\":true}", 10_000).get("sessionId"));
+            if (session != null) {
+                r.asking = session;
+                ask(r, session, "Fetch.enable", EVERY_REQUEST, 10_000);
+                tell(r, session, "Page.navigate", "{\"url\":\"https://browser.invalid/\"}");
+                JsonValue req = r.told.get(10, TimeUnit.SECONDS).get("request");
+                JsonValue hs = req == null ? null : req.get("headers");
+                Map<String, String> sent = new java.util.LinkedHashMap<>();
+                if (hs != null && hs.isObject()) for (String k : hs.keys()) sent.put(k, text(hs.get(k)));
+                hints = hints(sent);
+            }
+        } catch (Exception e) {
+            Debug.log("render browser did not say what it is: " + e);
+        } finally {
+            r.asking = null;
+            if (target != null) tell(r, null, "Target.closeTarget", "{\"targetId\":\"" + Cdp.jsonEscape(target) + "\"}");
+        }
+        return new Identity(withWindow(r.reported), hints);
+    }
+
+    private static Running launched(String binary, Settings settings, String with, boolean noSandbox, String userAgent) throws Unavailable {
         Running r = new Running();
         r.startedWith = with;
         try {
@@ -605,7 +694,7 @@ public final class RenderBrowser {
             r.profile = Files.createTempDirectory("opensuite-render");
             r.said = File.createTempFile("opensuite-render", ".log");
             r.said.deleteOnExit();
-            List<String> cmd = command(binary, r.profile, r.sink.getLocalPort(), settings);
+            List<String> cmd = command(binary, r.profile, r.sink.getLocalPort(), settings, userAgent);
             if (!viaSocket && new File("/bin/sh").canExecute()) startOnPipes(r, cmd);
             if (r.wire == null) startOnSocket(r, cmd);
             Thread reader = new Thread(() -> read(r), "opensuite-render");
@@ -613,8 +702,7 @@ public final class RenderBrowser {
             reader.start();
             // The first answer shows the browser is up and listening.
             JsonValue version = ask(r, null, "Browser.getVersion", "{}", 20_000);
-            String agent = version == null ? null : text(version.get("userAgent"));
-            if (agent != null && plain(agent)) r.userAgent = agent.replace("HeadlessChrome/", "Chrome/");
+            r.reported = version == null ? null : text(version.get("userAgent"));
             // A window a page opens is heard of here, and closed.
             ask(r, null, "Target.setDiscoverTargets", "{\"discover\":true}");
         } catch (Exception e) {
@@ -625,14 +713,11 @@ public final class RenderBrowser {
             Debug.log("render browser did not start: " + e + (text.isBlank() ? "" : "\n" + text.strip()));
             throw new Unavailable(sandbox ? "The system does not permit the browser's sandbox." : "The browser could not be started.", sandbox);
         }
-        Debug.log("render browser started, controlled over " + (r.ownPort > 0 ? "its socket on port " + r.ownPort : "pipes")
-                + (noSandbox ? ", without its sandbox" : ""));
-        running = r;
         return r;
     }
 
     /** The browser's command line: no window, a profile of its own, and no way out but through this process. */
-    static List<String> command(String binary, Path profile, int sinkPort, Settings settings) {
+    static List<String> command(String binary, Path profile, int sinkPort, Settings settings, String userAgent) {
         List<String> cmd = new ArrayList<>();
         cmd.add(binary);
         cmd.add("--headless=new");
@@ -674,6 +759,8 @@ public final class RenderBrowser {
             if (!settings.getBool(BrowserFlags.GPU, true)) cmd.add("--disable-gpu");
         }
         if (Os.MAC) cmd.add("--use-mock-keychain");
+        // A page is shown as a browser with a window would be sent it, and its scripts are told the same.
+        if (userAgent != null && plain(userAgent) && !userAgent.isBlank()) cmd.add("--user-agent=" + userAgent);
         return cmd;
     }
 
@@ -884,6 +971,14 @@ public final class RenderBrowser {
             if (method.equals("Target.targetCreated")) opened(r, params.get("targetInfo"));
             return;
         }
+        if (session.equals(r.asking)) {
+            if (method.equals("Fetch.requestPaused")) {
+                r.told.complete(params);
+                String id = text(params.get("requestId"));
+                if (id != null) tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"BlockedByClient\"}");
+            }
+            return;
+        }
         Job j = r.jobs.get(session);
         if (j == null) return;
         boolean page = session.equals(j.session);
@@ -994,7 +1089,7 @@ public final class RenderBrowser {
         FETCHERS.execute(() -> {
             try {
                 if (j.done || r.closed) return;
-                HttpMessage got = fetched(url, r.userAgent, r.ownPort);
+                HttpMessage got = fetched(url, r.userAgent, r.hints, r.ownPort);
                 if (j.done || r.closed) return;
                 if (got != null) fulfil(r, session, id, got, false);
                 else tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
@@ -1056,7 +1151,6 @@ public final class RenderBrowser {
             ask(r, j.session, "Target.setAutoAttach", WITH_WORKERS);
             ask(r, j.session, "Emulation.setDeviceMetricsOverride", "{\"width\":" + page.width + ",\"height\":" + HEIGHT
                     + ",\"deviceScaleFactor\":" + page.scale + ",\"mobile\":false}");
-            if (r.userAgent != null) ask(r, j.session, "Emulation.setUserAgentOverride", "{\"userAgent\":\"" + Cdp.jsonEscape(r.userAgent) + "\"}");
             // The browser says so each time what the page shows has changed.
             ask(r, j.session, "Page.startScreencast", "{\"format\":\"png\"}");
             JsonValue went = ask(r, j.session, "Page.navigate", "{\"url\":\"" + Cdp.jsonEscape(page.url) + "\"}", loadMs);
