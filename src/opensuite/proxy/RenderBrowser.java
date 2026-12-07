@@ -171,6 +171,38 @@ public final class RenderBrowser {
         return !(media.equals("application/json") || media.equals("text/json") || media.endsWith("+json"));
     }
 
+    // ---- what has been fetched before ----
+
+    /** The most that is kept of what pages had fetched, and the most of it one response may be. */
+    static final long KEEP_BYTES = 64L << 20;
+    static final int KEEP_ONE = 8 << 20;
+    /** What was fetched for a page, by address, least lately used first. */
+    private static final java.util.LinkedHashMap<String, HttpMessage> KEPT = new java.util.LinkedHashMap<>(64, 0.75f, true);
+    private static long keptBytes;
+
+    /** Keep what an address answered, for the next page that names it. */
+    static void keep(String url, HttpMessage response) {
+        if (url == null || response == null || response.length() > KEEP_ONE) return;
+        synchronized (KEPT) {
+            HttpMessage was = KEPT.put(url, response);
+            keptBytes += response.length() - (was == null ? 0 : was.length());
+            for (java.util.Iterator<HttpMessage> it = KEPT.values().iterator(); keptBytes > KEEP_BYTES && it.hasNext(); ) {
+                keptBytes -= it.next().length();
+                it.remove();
+            }
+        }
+    }
+
+    /** What an address answered when it was last fetched for a page, or null. */
+    static HttpMessage kept(String url) {
+        synchronized (KEPT) { return url == null ? null : KEPT.get(url); }
+    }
+
+    /** Forget everything that was fetched for pages. */
+    public static void forget() {
+        synchronized (KEPT) { KEPT.clear(); keptBytes = 0; }
+    }
+
     // ---- what a request of the page's is answered with ----
 
     enum Verdict {
@@ -895,6 +927,16 @@ public final class RenderBrowser {
             tell(r, session, "Fetch.fulfillRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"responseCode\":204,\"responseHeaders\":[]}");
             return;
         }
+        // What was fetched for a page before is not fetched again, and is all there is with additional requests off.
+        HttpMessage had = v == Verdict.FETCH && (method == null || method.equals("GET")) ? kept(url) : null;
+        if (had != null) {
+            j.inFlight.incrementAndGet();
+            FETCHERS.execute(() -> {
+                try { fulfil(r, session, id, had, false); }
+                finally { settled(j); }
+            });
+            return;
+        }
         if (v == Verdict.REFUSE || !j.page.fetch) {
             tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"BlockedByClient\"}");
             return;
@@ -929,6 +971,7 @@ public final class RenderBrowser {
                 opt.readTimeoutMs = opt.readTimeoutMs <= 0 ? 15_000 : Math.min(opt.readTimeoutMs, 15_000);
                 opt.followRedirects = false;   // the browser follows them, and each hop is asked about here
                 HttpClient.Result got = new HttpClient().send(a.service(), request(a, method == null ? "GET" : method, headers, body), opt);
+                if (got.ok() && (method == null || method.equals("GET"))) keep(url, got.response);
                 if (j.done || r.closed) return;
                 if (got.ok()) fulfil(r, session, id, got.response, false);
                 else tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
