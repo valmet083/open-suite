@@ -73,11 +73,32 @@ public final class RenderBrowserTest {
             Expect.equal(RenderBrowser.verdict("http://app.example/x", null, false, true, 0), RenderBrowser.Verdict.REFUSE, "a request of no known kind");
         });
         Harness.test("requests that only tell a server the page was looked at are refused", () -> {
-            for (String type : new String[] { "Ping", "CSPViolationReport", "Prefetch", "EventSource", "WebSocket" })
+            for (String type : new String[] { "Ping", "CSPViolationReport", "WebSocket" })
                 Expect.equal(RenderBrowser.verdict("http://app.example/x", type, false, true, 0), RenderBrowser.Verdict.REFUSE, type);
+            for (String type : new String[] { "Prefetch", "EventSource" })
+                Expect.equal(RenderBrowser.verdict("http://app.example/x", type, false, true, 0), RenderBrowser.Verdict.FETCH, type + " is a request of the page's like another");
         });
-        Harness.test("the page's icon is not fetched: a tab shows it, the picture does not", () ->
-                Expect.equal(RenderBrowser.verdict("http://app.example/favicon.ico", "Other", false, true, 0), RenderBrowser.Verdict.REFUSE, "the browser asks for it as a request of no particular kind"));
+        Harness.test("a response with nothing in it, one sent to be saved, and JSON are not shown", () -> {
+            Expect.isTrue(RenderBrowser.shows(html("<p>x")), "a page");
+            Expect.isTrue(RenderBrowser.shows(new HttpMessage("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nx".getBytes(StandardCharsets.ISO_8859_1))), "plain text");
+            Expect.isTrue(RenderBrowser.shows(new HttpMessage("HTTP/1.1 302 Found\r\nLocation: /a\r\n\r\nmoved".getBytes(StandardCharsets.ISO_8859_1))), "a redirect with a body, of no stated type");
+            Expect.isFalse(RenderBrowser.shows(new HttpMessage("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))), "no body");
+            Expect.isFalse(RenderBrowser.shows(new HttpMessage("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: Attachment; filename=a.html\r\n\r\n<p>x".getBytes(StandardCharsets.ISO_8859_1))), "an attachment");
+            for (String type : new String[] { "application/json", "Application/JSON; charset=utf-8", "application/problem+json", "text/json" })
+                Expect.isFalse(RenderBrowser.shows(new HttpMessage(("HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\n\r\n{}").getBytes(StandardCharsets.ISO_8859_1))), type);
+            Expect.isFalse(RenderBrowser.shows(null), "nothing at all");
+            Expect.isFalse(RenderBrowser.shows(new HttpMessage("GET / HTTP/1.1\r\nHost: a\r\n\r\nx".getBytes(StandardCharsets.ISO_8859_1))), "a request");
+        });
+        Harness.test("the page's icon and a service worker's script are not fetched; a worker's script is", () -> {
+            String icon = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+            Expect.isTrue(RenderBrowser.unwanted("Other", icon, null), "the icon: a tab shows it, the picture does not");
+            Expect.isTrue(RenderBrowser.unwanted("Other", "*/*", "script"), "a service worker would outlive the page");
+            Expect.isFalse(RenderBrowser.unwanted("Other", "*/*", null), "a worker's script, which the browser asks for the same way");
+            Expect.isFalse(RenderBrowser.unwanted("Other", null, null), "or with no word of what it accepts");
+            Expect.isFalse(RenderBrowser.unwanted("Image", icon, null), "an image the page shows is an image");
+            Expect.equal(RenderBrowser.verdict("http://app.example/w.js", "Other", false, true, 0), RenderBrowser.Verdict.FETCH, "and is fetched like the rest");
+            Expect.equal(RenderBrowser.verdict("http://app.example/w.js", "Other", false, false, 0), RenderBrowser.Verdict.REFUSE, "when requests are allowed");
+        });
         Harness.test("a page cannot reach the browser's own control port", () -> {
             for (String host : new String[] { "127.0.0.1", "localhost", "LOCALHOST", "127.1.2.3", "[::1]", "a.localhost", "0.0.0.0" })
                 Expect.equal(RenderBrowser.verdict("http://" + host + ":9222/json", "Fetch", false, true, 9222), RenderBrowser.Verdict.REFUSE, host);
@@ -143,13 +164,17 @@ public final class RenderBrowserTest {
             Map<String, String> headers = new LinkedHashMap<>();
             headers.put("User-Agent", "Browser/1");
             headers.put("Referer", "http://app.example/");
+            headers.put("Cookie", "session=1");
+            headers.put("Sec-Purpose", "prefetch");
+            headers.put("Accept", "text/css");
             headers.put("Host", "evil.example");
             headers.put("Content-Length", "999");
             headers.put("X-Split", "a\r\nInjected: 1");
             HttpMessage m = RenderBrowser.request(RenderBrowser.Address.parse("http://app.example:8080/s.css?v=1"), "GET", headers, null);
             String text = new String(m.raw(), StandardCharsets.ISO_8859_1);
             Expect.isTrue(text.startsWith("GET /s.css?v=1 HTTP/1.1\r\nHost: app.example:8080\r\n"), "the request line and the host of the address");
-            Expect.isTrue(text.contains("User-Agent: Browser/1\r\n") && text.contains("Referer: http://app.example/\r\n"), "the browser's headers");
+            Expect.isTrue(text.contains("User-Agent: Browser/1\r\n") && text.contains("Accept: text/css\r\n"), "the browser's headers");
+            Expect.isFalse(text.contains("Cookie") || text.contains("Referer") || text.contains("Purpose"), "but no cookie, not where the page was seen, nor that it was asked for ahead of need");
             Expect.isFalse(text.contains("evil.example") || text.contains("999") || text.contains("Injected"), "none that would change where it goes or how it is framed");
             HttpMessage post = RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/api"), "POST", Map.of(), "a=b".getBytes(StandardCharsets.ISO_8859_1));
             String posted = new String(post.raw(), StandardCharsets.ISO_8859_1);
@@ -173,6 +198,8 @@ public final class RenderBrowserTest {
         final ServerSocket socket;
         final List<String> seen = Collections.synchronizedList(new ArrayList<>());
         final Map<String, String[]> pages = new LinkedHashMap<>();
+        /** Each request as it was sent, by its path. */
+        final Map<String, String> heads = new java.util.concurrent.ConcurrentHashMap<>();
 
         Recorder() throws IOException {
             socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
@@ -204,6 +231,7 @@ public final class RenderBrowserTest {
                 String[] parts = line.split(" ");
                 if (parts.length < 2) return;
                 seen.add(parts[1]);
+                heads.put(parts[1], head.toString(StandardCharsets.ISO_8859_1));
                 String[] page = pages.get(parts[1]);
                 byte[] body = page == null ? new byte[0] : page[1].getBytes(StandardCharsets.UTF_8);
                 String headers = page == null ? "HTTP/1.1 404 Not Found\r\n"
@@ -251,7 +279,7 @@ public final class RenderBrowserTest {
         // Where the system does not permit the browser's sandbox (a container, root), the browser is not started
         // until the setting allows it.
         boolean[] noSandbox = { false };
-        try { RenderBrowser.render(new RenderBrowser.Page("http://app.example/", html("<p>x"), 400, 300, 1, false), settings); }
+        try { RenderBrowser.render(new RenderBrowser.Page("http://app.example/", html("<p>x"), 400, 1, false), settings); }
         catch (RenderBrowser.Unavailable e) {
             noSandbox[0] = e.sandbox;
             if (!e.sandbox) { Harness.test("the browser starts", () -> Expect.isTrue(false, e.getMessage())); return; }
@@ -293,9 +321,11 @@ public final class RenderBrowserTest {
             HttpMessage response = html(page);
             String url = server.at("/app/page?x=1");
 
+            server.page("/prefetched", "text/html", "<p>ahead");
+
             Harness.test("with additional requests off, a page is drawn and nothing is sent anywhere", () -> {
                 server.seen.clear();
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, response, 800, 600, 1, false), settings);
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, response, 800, 1, false), settings);
                 Expect.equal(at(shot, "inline"), BLUE, "the page's own markup and inline style are drawn");
                 Expect.equal(at(shot, "css"), WHITE, "its stylesheet is not applied");
                 Expect.equal(at(shot, "img"), WHITE, "nor its image shown");
@@ -307,7 +337,7 @@ public final class RenderBrowserTest {
 
             Harness.test("with additional requests on, what the page names is fetched by the suite, over http only", () -> {
                 server.seen.clear();
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, response, 800, 600, 1, true), settings);
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, response, 800, 1, true), settings);
                 Expect.equal(at(shot, "inline"), BLUE, "the page's own markup");
                 Expect.equal(at(shot, "css"), GREEN, "its stylesheet is applied");
                 Expect.equal(at(shot, "img"), GREEN, "its image shown");
@@ -321,7 +351,7 @@ public final class RenderBrowserTest {
                 Expect.isFalse(server.seen.contains("/x.jar"), "nor fetched: " + server.seen);
                 Expect.isFalse(server.seen.contains("/ping"), "no ping is sent: " + server.seen);
                 Expect.isFalse(server.seen.contains("/favicon.ico"), "the page's icon is not asked for: " + server.seen);
-                Expect.isFalse(server.seen.contains("/prefetched"), "nor a page fetched ahead of need: " + server.seen);
+                Expect.isTrue(server.seen.contains("/prefetched"), "what the page asks for ahead of need is fetched like the rest: " + server.seen);
                 Expect.equal(at(shot, "js"), GREEN, "the page's own script ran");
                 Expect.equal(at(shot, "script"), GREEN, "as did the script it names, once fetched");
                 Expect.equal(at(shot, "fetch"), GREEN, "and what that fetched came back to it");
@@ -329,9 +359,29 @@ public final class RenderBrowserTest {
                         "what scripts ask for goes by the suite: " + server.seen);
             });
 
+            Harness.test("what the suite fetches for a page carries no cookie, and does not say where the page was seen", () -> {
+                server.seen.clear();
+                server.heads.clear();
+                HttpMessage sets = new HttpMessage(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: fromheader=1; Path=/\r\n\r\n"
+                        + "<body style='margin:0;background:#fff'><div id=c style='position:absolute;left:0;top:0;width:100px;height:40px'></div>"
+                        + "<script>document.cookie='fromscript=1; path=/';"
+                        + "if(document.cookie.indexOf('fromscript=1')>=0)document.getElementById('c').style.background='rgb(0,128,0)';"
+                        + "var i=new Image();i.src='/after-cookie.png';document.body.appendChild(i);try{new Worker('/w2.js')}catch(e){}</script>").getBytes(StandardCharsets.ISO_8859_1));
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, sets, 400, 1, true), settings);
+                Expect.equal(colour(shot, 20, 20), GREEN, "the page has its cookies, as in a browser");
+                String head = server.heads.get("/after-cookie.png");
+                Expect.notNull(head, "what it then asks for is fetched: " + server.seen);
+                String lower = head == null ? "" : head.toLowerCase(java.util.Locale.ROOT);
+                Expect.isFalse(lower.contains("\ncookie:"), "without a cookie: " + head);
+                Expect.isFalse(lower.contains("\nreferer:"), "and without the page's address: " + head);
+                Expect.isTrue(lower.contains("\nuser-agent:") && !lower.contains("headless"), "as a browser with a window would ask: " + head);
+                String worker = server.heads.get("/w2.js");
+                Expect.isTrue(worker != null && worker.toLowerCase(java.util.Locale.ROOT).contains("\nuser-agent: mozilla"), "a worker's script included: " + worker);
+            });
+
             Harness.test("an https page is drawn from the stored response without a connection", () -> {
                 server.seen.clear();
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page("https://app.example/a/b", html("<body style='margin:0;background:rgb(0,128,0)'>"), 400, 300, 1, false), settings);
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page("https://app.example/a/b", html("<body style='margin:0;background:rgb(0,128,0)'>"), 400, 1, false), settings);
                 Expect.equal(colour(shot, 200, 150), GREEN, "the page");
                 Expect.equal(shot.image.getWidth(), 400, "at the width asked for");
             });
@@ -341,65 +391,111 @@ public final class RenderBrowserTest {
                 HttpMessage redirect = new HttpMessage(("HTTP/1.1 302 Found\r\nLocation: " + server.at("/frame") + "\r\nRefresh: 0;url=" + server.at("/frame")
                         + "\r\nContent-Type: text/html\r\n\r\n<meta http-equiv=refresh content='0;url=" + server.at("/frame") + "'>"
                         + "<body style='margin:0;background:rgb(0,0,255)'>").getBytes(StandardCharsets.ISO_8859_1));
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, redirect, 400, 300, 1, true), settings);
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, redirect, 400, 1, true), settings);
                 Expect.equal(colour(shot, 200, 150), BLUE, "the body the redirect carried");
                 Expect.isFalse(server.seen.contains("/frame"), "the page it points to is not opened: " + server.seen);
             });
 
-            Harness.test("a long page is drawn whole, a dense display with more dots", () -> {
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html("<body style='margin:0'><div style='height:3000px;background:rgb(0,128,0)'></div>"), 400, 300, 2, false), settings);
+            Harness.test("the top of a page is drawn, a dense display with more dots", () -> {
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html("<body style='margin:0'><div style='height:3000px;background:rgb(0,128,0)'></div>"), 400, 2, false), settings);
                 Expect.equal(shot.image.getWidth(), 800, "two dots to a pixel across");
-                Expect.equal(shot.image.getHeight(), 6000, "and down the whole page");
-                Expect.isFalse(shot.cut, "which is not cut");
-                Expect.equal(colour(shot, 200, 2990), GREEN, "to its foot");
+                Expect.equal(shot.image.getHeight(), 2 * RenderBrowser.HEIGHT, "and down as far as a page is drawn");
+                Expect.equal(shot.scale, 2.0, "which the picture says");
+                Expect.equal(colour(shot, 200, RenderBrowser.HEIGHT - 10), GREEN, "to its foot");
+                RenderBrowser.Shot wide = render(new RenderBrowser.Page(url, html("<body style='margin:0'><div style='width:3000px;height:50px;background:rgb(0,128,0)'></div>"), 400, 1, false), settings);
+                Expect.equal(wide.image.getWidth(), 400, "a page wider than the view is drawn at the view's width");
+                Expect.equal(wide.image.getHeight(), RenderBrowser.HEIGHT, "and a short one at the same height as any");
             });
 
             Harness.test("a response the browser would save is refused, and the browser stays up for the next", () -> {
                 HttpMessage binary = new HttpMessage("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n\u0000\u0001\u0002".getBytes(StandardCharsets.ISO_8859_1));
                 RenderBrowser.Unavailable why = null;
-                try { RenderBrowser.render(new RenderBrowser.Page(url, binary, 400, 300, 1, false), settings); }
+                try { RenderBrowser.render(new RenderBrowser.Page(url, binary, 400, 1, false), settings); }
                 catch (RenderBrowser.Unavailable e) { why = e; }
                 Expect.notNull(why, "nothing is drawn");
                 Expect.isTrue(why != null && why.page, "for this response's sake, not the browser's");
                 Expect.isTrue(RenderBrowser.open(), "the browser is still there");
             });
 
-            Harness.test("what a script opens outside the page's own requests reaches nothing", () -> {
+            Harness.test("a worker runs, and what it asks for goes by the suite or nowhere", () -> {
+                server.page("/w.js", "application/javascript", "fetch('/from-worker').then(r=>r.text()).then(t=>postMessage(t),()=>postMessage('failed'));");
+                server.page("/from-worker", "text/plain", "rgb(0,128,0)");
+                String works = "<body style='margin:0;background:#fff'><div id=w style='position:absolute;left:0;top:0;width:100px;height:40px'></div><script>"
+                        + "new Worker('/w.js').onmessage=function(m){document.getElementById('w').style.background=m.data};</script>";
                 server.seen.clear();
-                server.page("/w.js", "application/javascript", "fetch('/from-worker').catch(()=>{});");
-                String sockets = "<body style='margin:0;background:#fff'><div id=done style='position:absolute;left:0;top:0;width:100px;height:40px'></div><script>"
+                RenderBrowser.Shot off = render(new RenderBrowser.Page(url, html(works), 400, 1, false), settings);
+                Expect.equal(colour(off, 20, 20), WHITE, "with requests off there is no worker to run");
+                Expect.equal(server.seen.toString(), "[]", "and nothing is sent");
+                RenderBrowser.Shot on = render(new RenderBrowser.Page(url, html(works), 400, 1, true), settings);
+                Expect.equal(colour(on, 20, 20), GREEN, "with requests on the worker runs, and is answered: " + server.seen);
+                Expect.isTrue(server.seen.contains("/w.js") && server.seen.contains("/from-worker"), "by way of the suite: " + server.seen);
+            });
+
+            Harness.test("what a script opens outside the page's own requests reaches nothing", () -> {
+                String sockets = "<body style='margin:0;background:#fff'><div id=done style='position:absolute;left:0;top:0;width:100px;height:40px'></div>"
+                        + "<div id=opened style='position:absolute;left:0;top:50px;width:100px;height:40px'></div><script>"
                         + "try{new WebSocket('ws://127.0.0.1:" + server.port() + "/ws')}catch(e){}"
-                        + "try{new Worker('/w.js')}catch(e){}"
                         + "try{navigator.sendBeacon('/beacon','x')}catch(e){}"
-                        + "try{window.open('/popup')}catch(e){}"
-                        + "try{new EventSource('/events')}catch(e){}"
+                        + "try{if(window.open('/popup'))document.getElementById('opened').style.background='rgb(0,128,0)'}catch(e){}"
+                        + "try{navigator.serviceWorker.register('/sw.js').catch(function(){})}catch(e){}"
                         + "document.getElementById('done').style.background='rgb(0,128,0)';</script>";
                 for (boolean fetch : new boolean[] { false, true }) {
                     server.seen.clear();
-                    RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html(sockets), 400, 300, 1, fetch), settings);
+                    RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html(sockets), 400, 1, fetch), settings);
                     Expect.equal(colour(shot, 20, 20), GREEN, "the script ran to its end");
-                    for (String never : new String[] { "/ws", "/beacon", "/popup" })
+                    Expect.equal(colour(shot, 20, 70), GREEN, "a window it opens is given to it, as in a browser");
+                    for (String never : new String[] { "/ws", "/beacon", "/popup", "/sw.js" })
                         Expect.isFalse(server.seen.contains(never), never + " is not asked for with requests " + (fetch ? "on" : "off") + ": " + server.seen);
                     if (!fetch) Expect.equal(server.seen.toString(), "[]", "with requests off, nothing at all");
                 }
             });
 
+            Harness.test("a page that is watched is drawn again as it changes, until it is let go", () -> {
+                server.seen.clear();
+                String changing = "<body style='margin:0;background:#fff'><script>"
+                        + "setTimeout(function(){document.body.style.background='rgb(0,128,0)'},1500);"
+                        + "setInterval(function(){fetch('/tick').catch(function(){})},100);</script>";
+                List<RenderBrowser.Shot> later = Collections.synchronizedList(new ArrayList<>());
+                RenderBrowser.Page watched = new RenderBrowser.Page(url, html(changing), 400, 1, true).watch(later::add);
+                RenderBrowser.Shot first = render(watched, settings);
+                Expect.equal(colour(first, 20, 20), WHITE, "its first picture is of the page as it loaded");
+                boolean green = false;
+                for (long until = System.currentTimeMillis() + 8_000; !green && System.currentTimeMillis() < until; pause(100))
+                    synchronized (later) { for (RenderBrowser.Shot shot : later) green |= colour(shot, 20, 20).equals(GREEN); }
+                Expect.isTrue(green, "a later picture shows what its script did since: " + later.size() + " pictures");
+                Expect.isTrue(server.seen.contains("/tick"), "its scripts go on running, and asking: " + server.seen.size() + " requests");
+                RenderBrowser.idleMs = 0;
+                RenderBrowser.closeIfIdle();
+                Expect.isTrue(RenderBrowser.open(), "the browser is kept open for a page that is looked at");
+                watched.cancel();
+                pause(700);
+                server.seen.clear();
+                int pictures = later.size();
+                pause(700);
+                Expect.equal(server.seen.toString(), "[]", "once let go, the page asks for nothing more");
+                Expect.equal(later.size(), pictures, "and no more pictures of it come");
+                RenderBrowser.closeIfIdle();
+                Expect.isFalse(RenderBrowser.open(), "and the browser is closed when it has been idle");
+                RenderBrowser.idleMs = 120_000;
+            });
+
             Harness.test("a script that never ends does not take the browser with it", () -> {
                 RenderBrowser.loadMs = 1_500;
                 RenderBrowser.settleMs = 300;
-                RenderBrowser.Unavailable why = null;
-                try { RenderBrowser.render(new RenderBrowser.Page(url, html("<body><script>for(;;){}</script>"), 400, 300, 1, false), settings); }
-                catch (RenderBrowser.Unavailable e) { why = e; }
+                RenderBrowser.Shot none = render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,128,0)'><script>for(;;){}</script>"), 400, 1, false), settings);
                 RenderBrowser.loadMs = 10_000;
                 RenderBrowser.settleMs = 3_000;
-                Expect.isTrue(why != null && why.page, "the page is given up on");
+                Expect.equal(colour(none, 10, 10), WHITE, "a page that never got as far as showing anything is drawn as nothing");
                 Expect.isTrue(RenderBrowser.open(), "the browser is still there");
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,128,0)'>"), 400, 300, 1, false), settings);
-                Expect.equal(colour(shot, 10, 10), GREEN, "and draws the next page");
+                RenderBrowser.Shot stuck = render(new RenderBrowser.Page(url,
+                        html("<body style='margin:0;background:rgb(0,128,0)'><script>setTimeout(function(){for(;;){}},600)</script>"), 400, 1, false), settings);
+                Expect.equal(colour(stuck, 10, 10), GREEN, "one that showed something first is drawn as it last was");
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,0,255)'>"), 400, 1, false), settings);
+                Expect.equal(colour(shot, 10, 10), BLUE, "and the next page is drawn");
             });
 
             Harness.test("a page given up on is not drawn", () -> {
-                RenderBrowser.Page given = new RenderBrowser.Page(url, response, 400, 300, 1, false);
+                RenderBrowser.Page given = new RenderBrowser.Page(url, response, 400, 1, false);
                 given.cancel();
                 RenderBrowser.Unavailable why = null;
                 try { RenderBrowser.render(given, settings); } catch (RenderBrowser.Unavailable e) { why = e; }
@@ -412,7 +508,7 @@ public final class RenderBrowserTest {
                 RenderBrowser.closeIfIdle();
                 Expect.isFalse(RenderBrowser.open(), "closed when idle");
                 RenderBrowser.idleMs = 120_000;
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,128,0)'>"), 400, 300, 1, false), settings);
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,128,0)'>"), 400, 1, false), settings);
                 Expect.equal(colour(shot, 10, 10), GREEN, "and started again when next needed");
             });
 
@@ -420,7 +516,7 @@ public final class RenderBrowserTest {
                 RenderBrowser.shutdown();
                 RenderBrowser.viaSocket = true;
                 server.seen.clear();
-                RenderBrowser.Shot first = render(new RenderBrowser.Page(url, response, 800, 600, 1, false), settings);
+                RenderBrowser.Shot first = render(new RenderBrowser.Page(url, response, 800, 1, false), settings);
                 Expect.equal(at(first, "inline"), BLUE, "a page is drawn the same way");
                 Expect.equal(server.seen.toString(), "[]", "and with requests off nothing is sent");
                 int port = RenderBrowser.ownPort();
@@ -428,7 +524,7 @@ public final class RenderBrowserTest {
                 String reach = "<body style='margin:0;background:#fff'><img src='/i.svg' style='position:absolute;left:0;top:100px'>"
                         + "<img src='http://127.0.0.1:" + port + "/json/version'><link rel=stylesheet href='http://localhost:" + port + "/json/list'>";
                 int refused = RenderBrowser.refusedOwnPort.get();
-                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html(reach), 800, 600, 1, true), settings);
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html(reach), 800, 1, true), settings);
                 Expect.equal(at(shot, "img"), GREEN, "with requests on, the server is reached");
                 Expect.equal(RenderBrowser.refusedOwnPort.get() - refused, 2, "and both requests to the browser's own port are refused");
                 RenderBrowser.shutdown();
@@ -439,6 +535,10 @@ public final class RenderBrowserTest {
         } finally {
             local.delete();
         }
+    }
+
+    private static void pause(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 
     private static RenderBrowser.Shot render(RenderBrowser.Page page, Settings settings) {

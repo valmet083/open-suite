@@ -38,23 +38,29 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * Draws a stored response the way a browser shows it, for the message
  * editor's Render view.
  *
  * <p>One browser without a window is kept for all the editors. A response is
- * drawn in a browsing context of its own, which is thrown away once the
- * picture is taken, so a page that has been drawn holds no memory in the
- * browser and none of its scripts go on running.
+ * drawn in a browsing context of its own. A view that goes on looking at the
+ * page ({@link Page#watch}) is sent a new picture whenever what the page shows
+ * changes, and the context is thrown away when the view lets go
+ * ({@link Page#cancel}); otherwise it goes once the first picture is taken.
+ * A page nobody looks at holds no memory in the browser and none of its
+ * scripts go on running.
  *
  * <p><b>What the page can reach.</b> The browser never opens a connection of
  * its own. Its proxy is a port of this process that closes every connection,
- * and no name is resolved. Every request the page makes is stopped before it
- * is sent and handed here:
+ * and no name is resolved. Every request the page or a worker of it makes is
+ * stopped before it is sent and handed here:
  *
  * <ul>
  *   <li>the page itself is answered with the stored response;
+ *   <li>an {@code http} or {@code https} address that was fetched for a page
+ *       before is answered with what was fetched then;
  *   <li>anything else is refused, unless Settings > User interface > Message
  *       editor > HTML rendering allows additional requests. Then an
  *       {@code http} or {@code https} address is fetched with the suite's own
@@ -75,45 +81,48 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class RenderBrowser {
     private RenderBrowser() {}
 
-    /** A response to draw, and the size to draw it at. */
+    /** A response to draw, and the width to draw it at. */
     public static final class Page {
         final String url;
         final HttpMessage response;
-        final int width, height;
+        final int width;
         final double scale;
         final boolean fetch;
         private final CompletableFuture<Void> stop = new CompletableFuture<>();
+        private volatile Consumer<Shot> watcher;
 
-        /** Give up drawing this page: the view has moved on to another. */
+        /** Let go of this page: the view has moved on to another, or is no longer looked at. */
         public void cancel() { stop.complete(null); }
         boolean cancelled() { return stop.isDone(); }
 
         /**
+         * Keep the page open after its first picture, until {@link #cancel}:
+         * each later picture of it is handed to {@code later}, on a thread of
+         * the browser's.
+         */
+        public Page watch(Consumer<Shot> later) { watcher = later; return this; }
+
+        /**
          * @param url      the address the response came from, which relative addresses in it are read against
-         * @param width    the view's width and height, in the page's own (CSS) pixels
+         * @param width    the view's width, in the page's own (CSS) pixels
          * @param scale    screen dots to a CSS pixel
          * @param fetch    whether the page may have what it names fetched
          */
-        public Page(String url, HttpMessage response, int width, int height, double scale, boolean fetch) {
+        public Page(String url, HttpMessage response, int width, double scale, boolean fetch) {
             this.url = url;
             this.response = response;
             this.width = Math.max(320, Math.min(width, MAX_WIDTH));
-            this.height = Math.max(200, Math.min(height, 4000));
             this.scale = scale < 1 ? 1 : Math.min(scale, 3);
             this.fetch = fetch;
         }
     }
 
-    /** The picture of a page. */
+    /** The picture of a page: its first {@link #HEIGHT} pixels, at the width asked for. */
     public static final class Shot {
         public final BufferedImage image;
         /** Screen dots to a CSS pixel in {@link #image}. */
         public final double scale;
-        /** Whether the page was longer than the picture. */
-        public final boolean cut;
-        Shot(BufferedImage image, double scale, boolean cut) {
-            this.image = image; this.scale = scale; this.cut = cut;
-        }
+        Shot(BufferedImage image, double scale) { this.image = image; this.scale = scale; }
     }
 
     /** Why a page could not be drawn by the browser. */
@@ -127,13 +136,15 @@ public final class RenderBrowser {
     }
 
     static final int MAX_WIDTH = 4096;
-    /** The most of a page that is drawn, in screen dots: a longer page is cut. */
-    static final int MAX_HEIGHT_DOTS = 12000;
-    /** The most requests one page is answered; a script asking for more is refused the rest. */
-    static final int MAX_REQUESTS = 200;
+    /** How much of a page is drawn, from its top, in the page's own (CSS) pixels. */
+    public static final int HEIGHT = 1200;
     /** How long a page is given to load, and then for what its scripts ask for afterwards. */
     static volatile long loadMs = 10_000, settleMs = 3_000;
     private static final long QUIET_MS = 300;
+    /** A page that is watched waits this long at most before its first picture: what comes later is in the next. */
+    private static final long WATCHED_SETTLE_MS = 1_000;
+    /** The least time between two pictures of a page that keeps changing. */
+    private static final long FRAME_MS = 100;
     /** The browser is closed when nothing has been drawn for this long. */
     static volatile long idleMs = 120_000;
 
@@ -144,6 +155,21 @@ public final class RenderBrowser {
 
     /** True if there is a browser to draw with. */
     public static boolean available() { return EmbeddedBrowser.available(); }
+
+    /**
+     * Whether a response is one the Render view shows: not one with nothing
+     * in it, one sent to be saved rather than shown, or JSON.
+     */
+    public static boolean shows(HttpMessage response) {
+        if (response == null || response.isRequest() || response.body().length == 0) return false;
+        String saved = response.header("Content-Disposition");
+        if (saved != null && saved.trim().toLowerCase(Locale.ROOT).startsWith("attachment")) return false;
+        String type = response.header("Content-Type");
+        if (type == null) return true;
+        int end = type.indexOf(';');
+        String media = (end < 0 ? type : type.substring(0, end)).trim().toLowerCase(Locale.ROOT);
+        return !(media.equals("application/json") || media.equals("text/json") || media.endsWith("+json"));
+    }
 
     // ---- what a request of the page's is answered with ----
 
@@ -173,15 +199,27 @@ public final class RenderBrowser {
         // Failing it would have the browser put its error page there instead.
         if (type.equals("Document")) return Verdict.STAY;
         // Not needed to draw a page, and each tells a server that the page was looked at.
-        if (type.equals("Ping") || type.equals("CSPViolationReport") || type.equals("Prefetch")
-                || type.equals("EventSource") || type.equals("WebSocket")) return Verdict.REFUSE;
-        // The page's icon, which a tab shows and the picture does not, and what a page asks for ahead of need.
-        if (type.equals("Other")) return Verdict.REFUSE;
+        if (type.equals("Ping") || type.equals("CSPViolationReport") || type.equals("WebSocket")) return Verdict.REFUSE;
         if (!fetch) return Verdict.REFUSE;
         Address a = Address.parse(url);
         if (a == null) return Verdict.REFUSE;   // file:, jar:, ftp:, anything but http and https
         if (ownPort > 0 && a.port == ownPort && a.loopback()) { refusedOwnPort.incrementAndGet(); return Verdict.REFUSE; }
         return Verdict.FETCH;
+    }
+
+    /**
+     * Whether a request is one a page's picture has no use for, going by how
+     * the browser asks: the page's icon, which a tab shows and a picture does
+     * not, and the script of a service worker, which would outlive the page.
+     * The browser gives both as requests of no particular kind, as it does a
+     * worker's script, which is wanted.
+     *
+     * @param accept         the request's Accept header
+     * @param serviceWorker  the request's Service-Worker header
+     */
+    static boolean unwanted(String type, String accept, String serviceWorker) {
+        if (!"Other".equals(type)) return false;
+        return serviceWorker != null || (accept != null && accept.trim().toLowerCase(Locale.ROOT).startsWith("image/"));
     }
 
     /** An http or https address, taken apart without correcting it. */
@@ -332,6 +370,10 @@ public final class RenderBrowser {
             String n = name.toLowerCase(Locale.ROOT);
             if (n.equals("host") || n.equals("content-length") || n.equals("connection") || n.equals("transfer-encoding")
                     || !token(name) || value == null || !plain(value)) continue;
+            // A page that is only being looked at is not signed in, and does not say where it was seen.
+            if (n.equals("cookie") || n.equals("referer")) continue;
+            // Nor that it was asked for ahead of need.
+            if (n.equals("sec-purpose") || n.equals("purpose")) continue;
             if (n.equals("accept-encoding")) encoding = true;
             b.append(name).append(": ").append(value).append("\r\n");
         }
@@ -359,9 +401,12 @@ public final class RenderBrowser {
         ServerSocket sink;
         File said;
         int ownPort;
+        /** What the browser calls itself, less the word that says it has no window: a page is shown as a browser with one would be sent it. */
+        volatile String userAgent;
         final AtomicInteger ids = new AtomicInteger();
         final Map<Integer, CompletableFuture<JsonValue>> asked = new ConcurrentHashMap<>();
-        volatile Job job;
+        /** The pages open now, by each session that speaks for one (its own, and its workers') and by browsing context. */
+        final Map<String, Job> jobs = new ConcurrentHashMap<>(), contexts = new ConcurrentHashMap<>();
         /** Set once the browser no longer answers: by its closing, or by this side closing it. */
         volatile boolean closed;
         /** Set once its process, port and profile have been cleared away, which is done once. */
@@ -370,20 +415,25 @@ public final class RenderBrowser {
         String startedWith;
     }
 
-    /** One page being drawn. */
+    /** One page that is open. */
     private static final class Job {
         final Page page;
-        String session;
-        final AtomicBoolean first = new AtomicBoolean(true);
+        volatile String context, target, session;
+        final AtomicBoolean first = new AtomicBoolean(true), ended = new AtomicBoolean();
         final AtomicInteger requests = new AtomicInteger(), inFlight = new AtomicInteger();
         final CompletableFuture<Void> loaded = new CompletableFuture<>();
         volatile long lastActivity = System.currentTimeMillis();
         volatile boolean done;
+        /** Set once the first picture has been handed over: later ones go to the page's watcher. */
+        volatile boolean live;
+        /** The browser's latest picture of the page, as it sent it. */
+        volatile String latest;
+        volatile long frameAt;
         Job(Page page) { this.page = page; }
     }
 
     private static volatile Running running;
-    private static long lastUsed;
+    private static volatile long lastUsed;
     private static final Object LOCK = new Object();
     private static final ExecutorService FETCHERS = Executors.newFixedThreadPool(6, r -> {
         Thread t = new Thread(r, "opensuite-render-fetch");
@@ -395,14 +445,21 @@ public final class RenderBrowser {
         t.setDaemon(true);
         return t;
     });
+    /** Hands on the pictures of pages that are watched, and lets go of the pages. */
+    private static final java.util.concurrent.ScheduledExecutorService FRAMES = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "opensuite-render-frames");
+        t.setDaemon(true);
+        return t;
+    });
     static {
         IDLE.scheduleWithFixedDelay(RenderBrowser::closeIfIdle, 15, 15, TimeUnit.SECONDS);
         Runtime.getRuntime().addShutdownHook(new Thread(RenderBrowser::shutdown, "opensuite-render-exit"));
     }
 
     /**
-     * Draw a page. Blocks until the picture is taken, so it is never called on
-     * the event thread; one page is drawn at a time.
+     * Draw a page. Blocks until its first picture is taken, so it is never
+     * called on the event thread; one page is opened at a time. A page that is
+     * watched stays open afterwards, until it is cancelled.
      *
      * @throws Unavailable when there is no browser, or it cannot be started or stops answering
      */
@@ -437,7 +494,8 @@ public final class RenderBrowser {
     static void closeIfIdle() {
         // A page being drawn holds the lock, and sets the time of last use as it ends.
         synchronized (LOCK) {
-            if (running != null && System.currentTimeMillis() - lastUsed >= idleMs) { close(running); running = null; }
+            // A page a view is still looking at keeps the browser open.
+            if (running != null && running.contexts.isEmpty() && System.currentTimeMillis() - lastUsed >= idleMs) { close(running); running = null; }
         }
     }
 
@@ -476,7 +534,11 @@ public final class RenderBrowser {
             reader.setDaemon(true);
             reader.start();
             // The first answer shows the browser is up and listening.
-            ask(r, null, "Browser.getVersion", "{}", 20_000);
+            JsonValue version = ask(r, null, "Browser.getVersion", "{}", 20_000);
+            String agent = version == null ? null : text(version.get("userAgent"));
+            if (agent != null && plain(agent)) r.userAgent = agent.replace("HeadlessChrome/", "Chrome/");
+            // A window a page opens is heard of here, and closed.
+            ask(r, null, "Target.setDiscoverTargets", "{\"discover\":true}");
         } catch (Exception e) {
             String text = "";
             try { if (r.said != null) text = Files.readString(r.said.toPath(), StandardCharsets.ISO_8859_1); } catch (IOException ignored) { }
@@ -518,6 +580,8 @@ public final class RenderBrowser {
         cmd.add("--disk-cache-size=1");
         cmd.add("--mute-audio");
         cmd.add("--hide-scrollbars");
+        // A page may open a window as it would in a browser. It is closed at once, and nothing is loaded in it.
+        cmd.add("--disable-popup-blocking");
         // The picture's colours are the page's own, whatever display the browser thinks it has.
         cmd.add("--force-color-profile=srgb");
         // No window of its own: a page is opened for each response and closed after it.
@@ -697,8 +761,7 @@ public final class RenderBrowser {
         } finally {
             r.closed = true;
             for (CompletableFuture<JsonValue> f : r.asked.values()) f.completeExceptionally(new IOException("the browser closed"));
-            Job j = r.job;
-            if (j != null) j.loaded.completeExceptionally(new IOException("the browser closed"));
+            for (Job j : r.jobs.values()) j.loaded.completeExceptionally(new IOException("the browser closed"));
         }
     }
 
@@ -734,51 +797,117 @@ public final class RenderBrowser {
 
     private static String text(JsonValue v) { return v != null && v.isString() ? v.asString() : null; }
 
+    private static final String EVERY_REQUEST = "{\"patterns\":[{\"urlPattern\":\"*\"}]}";
+    private static final String WITH_WORKERS = "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}";
+
     private static void event(Running r, String method, String session, JsonValue params) {
-        Job j = r.job;
-        if (j == null || session == null || !session.equals(j.session) || params == null) return;
+        if (params == null) return;
+        if (session == null) {
+            if (method.equals("Target.targetCreated")) opened(r, params.get("targetInfo"));
+            return;
+        }
+        Job j = r.jobs.get(session);
+        if (j == null) return;
+        boolean page = session.equals(j.session);
         switch (method) {
-            case "Fetch.requestPaused" -> paused(r, j, params);
-            case "Page.loadEventFired" -> j.loaded.complete(null);
+            case "Fetch.requestPaused" -> paused(r, j, session, params);
+            case "Page.loadEventFired" -> { if (page) j.loaded.complete(null); }
             // A script's alert would hold the page still until answered.
             case "Page.javascriptDialogOpening" -> tell(r, session, "Page.handleJavaScriptDialog", "{\"accept\":false}");
-            case "Inspector.targetCrashed" -> j.loaded.completeExceptionally(new IOException("the page crashed the browser's renderer"));
+            case "Page.screencastFrame" -> { if (page) frame(r, j, params); }
+            case "Target.attachedToTarget" -> attached(r, j, params);
+            case "Target.detachedFromTarget" -> {
+                String child = text(params.get("sessionId"));
+                if (child != null && !child.equals(j.session)) r.jobs.remove(child);
+            }
+            case "Inspector.targetCrashed" -> { if (page) j.loaded.completeExceptionally(new IOException("the page crashed the browser's renderer")); }
             default -> { }
         }
     }
 
-    /** A request of the page's, stopped before it was sent: answer it or refuse it. */
-    private static void paused(Running r, Job j, JsonValue p) {
+    /** A worker of the page's has started, and waits: what it asks for is stopped here as the page's is, and then it runs. */
+    private static void attached(Running r, Job j, JsonValue p) {
+        String child = text(p.get("sessionId"));
+        if (child == null || j.done) return;
+        r.jobs.put(child, j);
+        tell(r, child, "Fetch.enable", EVERY_REQUEST);
+        tell(r, child, "Target.setAutoAttach", WITH_WORKERS);
+        tell(r, child, "Runtime.runIfWaitingForDebugger", "{}");
+    }
+
+    /** Something new is open in the browser. A window a page opened for itself is closed: the view shows the response and nothing else. */
+    private static void opened(Running r, JsonValue info) {
+        if (info == null || !"page".equals(text(info.get("type")))) return;
+        String context = text(info.get("browserContextId")), target = text(info.get("targetId"));
+        Job j = context == null ? null : r.contexts.get(context);
+        if (j == null || target == null || target.equals(j.target)) return;
+        tell(r, null, "Target.closeTarget", "{\"targetId\":\"" + Cdp.jsonEscape(target) + "\"}");
+    }
+
+    /** The browser's picture of a page that has changed. It sends the next once this one is acknowledged. */
+    private static void frame(Running r, Job j, JsonValue p) {
+        String data = text(p.get("data"));
+        JsonValue number = p.get("sessionId");
+        if (data == null || number == null || !number.isNumber()) return;
+        int ack = number.asInt();
+        j.latest = data;
+        long wait = Math.max(0, j.frameAt + FRAME_MS - System.currentTimeMillis());
+        FRAMES.schedule(() -> {
+            j.frameAt = System.currentTimeMillis();
+            if (j.done || r.closed) return;
+            Consumer<Shot> watcher = j.page.watcher;
+            if (j.live && watcher != null && !j.page.cancelled()) {
+                try {
+                    BufferedImage image = picture(data);
+                    if (image != null) watcher.accept(new Shot(image, image.getWidth() / (double) j.page.width));
+                } catch (RuntimeException e) { Debug.log("render view: " + e); }
+            }
+            tell(r, j.session, "Page.screencastFrameAck", "{\"sessionId\":" + ack + "}");
+        }, wait, TimeUnit.MILLISECONDS);
+    }
+
+    private static BufferedImage picture(String data) {
+        try { return data == null ? null : javax.imageio.ImageIO.read(new ByteArrayInputStream(Base64.getDecoder().decode(data))); }
+        catch (IOException | IllegalArgumentException e) { return null; }
+    }
+
+    /** A request of the page's or of a worker of it, stopped before it was sent: answer it or refuse it. */
+    private static void paused(Running r, Job j, String session, JsonValue p) {
         String id = text(p.get("requestId"));
         JsonValue req = p.get("request");
         if (id == null || req == null) return;
         String url = text(req.get("url")), type = text(p.get("resourceType"));
+        String method = text(req.get("method"));
         j.lastActivity = System.currentTimeMillis();
-        Verdict v = verdict(url, type, j.first.compareAndSet(true, false), j.page.fetch, r.ownPort);
-        // Fetched in case the reader goes there next, which a picture's reader cannot.
+        // What it would be with additional requests allowed: whether they are is asked below.
+        Verdict v = verdict(url, type, j.first.compareAndSet(true, false), true, r.ownPort);
         JsonValue sent = req.get("headers");
-        if (v == Verdict.FETCH && sent != null && sent.isObject() && sent.get("Sec-Purpose") != null) v = Verdict.REFUSE;
-        if (v == Verdict.FETCH && j.requests.incrementAndGet() > MAX_REQUESTS) v = Verdict.REFUSE;
+        if (v == Verdict.FETCH && sent != null && sent.isObject() && unwanted(type, text(sent.get("Accept")), text(sent.get("Service-Worker")))) v = Verdict.REFUSE;
         if (v == Verdict.STORED) {
             j.inFlight.incrementAndGet();
             FETCHERS.execute(() -> {
-                try { fulfil(r, j, id, j.page.response, true); }
+                try { fulfil(r, session, id, j.page.response, true); }
                 finally { settled(j); }
             });
             return;
         }
         if (v == Verdict.STAY) {
-            tell(r, j.session, "Fetch.fulfillRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"responseCode\":204,\"responseHeaders\":[]}");
+            tell(r, session, "Fetch.fulfillRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"responseCode\":204,\"responseHeaders\":[]}");
             return;
         }
-        if (v == Verdict.REFUSE) {
-            tell(r, j.session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"BlockedByClient\"}");
+        if (v == Verdict.REFUSE || !j.page.fetch) {
+            tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"BlockedByClient\"}");
             return;
         }
-        String method = text(req.get("method"));
+        j.requests.incrementAndGet();
         Map<String, String> headers = new java.util.LinkedHashMap<>();
         JsonValue hs = req.get("headers");
         if (hs != null && hs.isObject()) for (String k : hs.keys()) headers.put(k, text(hs.get(k)));
+        // Every request says the same of the browser, a worker's script too, which the browser hands over without.
+        if (r.userAgent != null) {
+            headers.keySet().removeIf(k -> k.equalsIgnoreCase("User-Agent"));
+            headers.put("User-Agent", r.userAgent);
+        }
         String post = text(req.get("postData"));
         JsonValue more = req.get("hasPostData");
         boolean hasBody = more != null && more.isBoolean() && more.asBoolean();
@@ -788,7 +917,7 @@ public final class RenderBrowser {
                 if (j.done || r.closed) return;
                 byte[] body = post == null ? null : post.getBytes(StandardCharsets.UTF_8);
                 if (body == null && hasBody) {
-                    JsonValue got = ask(r, j.session, "Fetch.getRequestPostData", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\"}");
+                    JsonValue got = ask(r, session, "Fetch.getRequestPostData", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\"}");
                     String data = got == null ? null : text(got.get("postData"));
                     JsonValue b64 = got == null ? null : got.get("base64Encoded");
                     if (data != null) body = b64 != null && b64.isBoolean() && b64.asBoolean() ? Base64.getDecoder().decode(data) : data.getBytes(StandardCharsets.UTF_8);
@@ -801,10 +930,10 @@ public final class RenderBrowser {
                 opt.followRedirects = false;   // the browser follows them, and each hop is asked about here
                 HttpClient.Result got = new HttpClient().send(a.service(), request(a, method == null ? "GET" : method, headers, body), opt);
                 if (j.done || r.closed) return;
-                if (got.ok()) fulfil(r, j, id, got.response, false);
-                else tell(r, j.session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
+                if (got.ok()) fulfil(r, session, id, got.response, false);
+                else tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
             } catch (Exception e) {
-                tell(r, j.session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
+                tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
             } finally {
                 settled(j);
             }
@@ -816,9 +945,9 @@ public final class RenderBrowser {
         j.lastActivity = System.currentTimeMillis();
     }
 
-    private static void fulfil(Running r, Job j, String id, HttpMessage response, boolean page) {
+    private static void fulfil(Running r, String session, String id, HttpMessage response, boolean page) {
         try {
-            ask(r, j.session, "Fetch.fulfillRequest", answer(id, response, page));
+            ask(r, session, "Fetch.fulfillRequest", answer(id, response, page));
         } catch (Exception e) {
             // A header the browser will not take: the page is still shown, as plain a response as can be.
             if (page && !r.closed) {
@@ -826,9 +955,9 @@ public final class RenderBrowser {
                 HttpMessage bare = new HttpMessage(Bytes.concat(
                         ("HTTP/1.1 200 OK\r\n" + (type != null && plain(type) ? "Content-Type: " + type + "\r\n" : "") + "\r\n").getBytes(StandardCharsets.ISO_8859_1),
                         bodyOf(response)));
-                tell(r, j.session, "Fetch.fulfillRequest", answer(id, bare, true));
+                tell(r, session, "Fetch.fulfillRequest", answer(id, bare, true));
             } else {
-                tell(r, j.session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
+                tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
             }
         }
     }
@@ -842,22 +971,28 @@ public final class RenderBrowser {
 
     private static Shot draw(Running r, Page page) throws Exception {
         Job j = new Job(page);
-        String context = text(ask(r, null, "Target.createBrowserContext", "{\"disposeOnDetach\":true}").get("browserContextId"));
-        if (context == null) throw new IOException("the browser gave no context for the page");
-        String ctx = Cdp.jsonEscape(context);
+        j.context = text(ask(r, null, "Target.createBrowserContext", "{\"disposeOnDetach\":true}").get("browserContextId"));
+        if (j.context == null) throw new IOException("the browser gave no context for the page");
+        String ctx = Cdp.jsonEscape(j.context);
+        boolean watched = false;
         try {
             // Nothing the page offers is saved to this computer.
             ask(r, null, "Browser.setDownloadBehavior", "{\"behavior\":\"deny\",\"browserContextId\":\"" + ctx + "\"}");
-            String target = text(ask(r, null, "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":\"" + ctx
-                    + "\",\"width\":" + page.width + ",\"height\":" + page.height + "}").get("targetId"));
-            j.session = text(ask(r, null, "Target.attachToTarget", "{\"targetId\":\"" + Cdp.jsonEscape(target) + "\",\"flatten\":true}").get("sessionId"));
+            j.target = text(ask(r, null, "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":\"" + ctx
+                    + "\",\"width\":" + page.width + ",\"height\":" + HEIGHT + "}").get("targetId"));
+            j.session = text(ask(r, null, "Target.attachToTarget", "{\"targetId\":\"" + Cdp.jsonEscape(j.target) + "\",\"flatten\":true}").get("sessionId"));
             if (j.session == null) throw new IOException("the browser gave no session for the page");
-            r.job = j;
+            r.jobs.put(j.session, j);
+            r.contexts.put(j.context, j);
             ask(r, j.session, "Page.enable", "{}");
-            // Every request, of every kind, stops here before it is sent.
-            ask(r, j.session, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}");
-            ask(r, j.session, "Emulation.setDeviceMetricsOverride", "{\"width\":" + page.width + ",\"height\":" + page.height
+            // Every request, of every kind, stops here before it is sent; a worker's too, which waits until that is so.
+            ask(r, j.session, "Fetch.enable", EVERY_REQUEST);
+            ask(r, j.session, "Target.setAutoAttach", WITH_WORKERS);
+            ask(r, j.session, "Emulation.setDeviceMetricsOverride", "{\"width\":" + page.width + ",\"height\":" + HEIGHT
                     + ",\"deviceScaleFactor\":" + page.scale + ",\"mobile\":false}");
+            if (r.userAgent != null) ask(r, j.session, "Emulation.setUserAgentOverride", "{\"userAgent\":\"" + Cdp.jsonEscape(r.userAgent) + "\"}");
+            // The browser says so each time what the page shows has changed.
+            ask(r, j.session, "Page.startScreencast", "{\"format\":\"png\"}");
             JsonValue went = ask(r, j.session, "Page.navigate", "{\"url\":\"" + Cdp.jsonEscape(page.url) + "\"}", loadMs);
             String failed = went == null ? null : text(went.get("errorText"));
             // A response the browser would save rather than show, or an address it will not open.
@@ -867,34 +1002,48 @@ public final class RenderBrowser {
             catch (java.util.concurrent.TimeoutException slow) { /* drawn as far as it has got */ }
             catch (java.util.concurrent.ExecutionException e) { throw e.getCause() instanceof Exception c ? c : e; }
             // What a script asks for once the page has loaded is waited for, briefly.
-            long until = Math.min(System.currentTimeMillis() + settleMs, began + loadMs + settleMs);
+            long settle = page.watcher == null ? settleMs : Math.min(settleMs, WATCHED_SETTLE_MS);
+            long until = Math.min(System.currentTimeMillis() + settle, began + loadMs + settle);
             while (!page.cancelled() && System.currentTimeMillis() < until
                     && (j.inFlight.get() > 0 || System.currentTimeMillis() - j.lastActivity < QUIET_MS)) Thread.sleep(40);
             if (page.cancelled()) throw new Unavailable("Another page was asked for.", false, true);
-            JsonValue metrics;
-            try { metrics = ask(r, j.session, "Page.getLayoutMetrics", "{}", 5_000); }
-            // A script that never yields: the page goes with its context, and the browser is none the worse.
-            catch (java.util.concurrent.TimeoutException busy) { throw new Unavailable("The page kept the browser busy.", false, true); }
-            JsonValue size = metrics == null ? null : metrics.get("cssContentSize");
-            double w = size == null ? page.width : size.get("width").asDouble(), h = size == null ? page.height : size.get("height").asDouble();
-            int width = (int) Math.max(page.width, Math.min(Math.ceil(w), MAX_WIDTH));
-            int most = (int) Math.max(page.height, Math.floor(MAX_HEIGHT_DOTS / page.scale));
-            int height = (int) Math.max(page.height, Math.min(Math.ceil(h), most));
-            boolean cut = Math.ceil(h) > most;
-            JsonValue shot = ask(r, j.session, "Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":true,"
-                    + "\"clip\":{\"x\":0,\"y\":0,\"width\":" + width + ",\"height\":" + height + ",\"scale\":1}}", 30_000);
-            String data = shot == null ? null : text(shot.get("data"));
-            if (data == null) throw new IOException("the browser gave no picture");
-            BufferedImage image = javax.imageio.ImageIO.read(new ByteArrayInputStream(Base64.getDecoder().decode(data)));
-            if (image == null) throw new IOException("the browser's picture could not be read");
+            BufferedImage image = null;
+            try {
+                JsonValue shot = ask(r, j.session, "Page.captureScreenshot", "{\"format\":\"png\"}", 5_000);
+                image = picture(shot == null ? null : text(shot.get("data")));
+            } catch (java.util.concurrent.TimeoutException busy) {
+                // A script that never yields: the page is shown as it last was, or as nothing if it never was.
+                image = picture(j.latest);
+            }
+            if (image == null) {
+                image = new BufferedImage((int) Math.round(page.width * page.scale), (int) Math.round(HEIGHT * page.scale), BufferedImage.TYPE_INT_RGB);
+                java.awt.Graphics2D g = image.createGraphics();
+                g.setColor(java.awt.Color.WHITE);
+                g.fillRect(0, 0, image.getWidth(), image.getHeight());
+                g.dispose();
+            }
             if (Debug.enabled()) Debug.log("rendered " + page.url + " in " + (System.currentTimeMillis() - began) + " ms, " + image.getWidth() + "x" + image.getHeight()
-                    + ", additional requests " + (page.fetch ? "on (" + Math.min(j.requests.get(), MAX_REQUESTS) + " fetched)" : "off"));
-            return new Shot(image, page.scale, cut);
+                    + ", additional requests " + (page.fetch ? "on (" + j.requests.get() + " fetched)" : "off"));
+            Shot shot = new Shot(image, image.getWidth() / (double) page.width);
+            if (page.watcher != null) {
+                // The page stays as it is, and its later pictures are handed on, until the view lets go of it.
+                watched = true;
+                j.live = true;
+                page.stop.thenRunAsync(() -> end(r, j), FRAMES);
+            }
+            return shot;
         } finally {
-            j.done = true;
-            r.job = null;
-            // The page, its scripts, its cookies and anything it opened go with the context.
-            if (!r.closed) tell(r, null, "Target.disposeBrowserContext", "{\"browserContextId\":\"" + ctx + "\"}");
+            if (!watched) end(r, j);
         }
+    }
+
+    /** Let go of a page: it, its scripts, its workers, its cookies and anything it opened go with its context. */
+    private static void end(Running r, Job j) {
+        if (!j.ended.compareAndSet(false, true)) return;
+        j.done = true;
+        r.jobs.values().removeIf(other -> other == j);
+        r.contexts.values().removeIf(other -> other == j);
+        if (!r.closed && j.context != null) tell(r, null, "Target.disposeBrowserContext", "{\"browserContextId\":\"" + Cdp.jsonEscape(j.context) + "\"}");
+        lastUsed = System.currentTimeMillis();
     }
 }

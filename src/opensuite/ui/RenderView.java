@@ -11,7 +11,6 @@ import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
-import javax.swing.JTextArea;
 import javax.swing.Scrollable;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
@@ -35,18 +34,17 @@ import java.util.concurrent.Executors;
 /**
  * The message editor's Render view: a response as a browser shows it.
  *
- * <p>The page is drawn by {@link RenderBrowser} and shown here as a picture.
- * Only a view that is on screen has one: a view that is hidden, by another
- * tab of the editor or of the window, lets its picture go and asks for it
- * again when it is next looked at.
- *
- * <p>Without a browser to draw with, the response is shown by the text pane
- * the editor hands over, which reads the markup alone and fetches nothing.
+ * <p>The page is drawn by {@link RenderBrowser} and shown here as a picture,
+ * which is replaced whenever what the page shows changes. The picture is not
+ * a page: nothing in it can be clicked or typed into. Only a view that is on
+ * screen has a page open: a view that is hidden, by another tab of the editor
+ * or of the window, lets its page and its picture go and asks for them again
+ * when it is next looked at.
  */
 final class RenderView extends JPanel {
     /** A response body past this is not handed to the browser. */
     private static final int MAX_BODY = 20 * 1024 * 1024;
-    private static final String WAIT = "wait", PICTURE = "picture", PLAIN = "plain";
+    private static final String WAIT = "wait", PICTURE = "picture";
 
     /** One page is drawn at a time, for all the editors. */
     private static final ExecutorService DRAWING = Executors.newSingleThreadExecutor(r -> {
@@ -57,47 +55,31 @@ final class RenderView extends JPanel {
 
     private final CardLayout cards = new CardLayout();
     private final JPanel body = new JPanel(cards);
+    /** Says that the page is on its way, or that there is none to show. */
     private final JLabel waiting = Ui.label("");
-    /** A line above the page saying how it is shown, when that is not as a browser shows it. Plain text, wrapped to the view. */
-    private final JTextArea note = new JTextArea();
     private final Picture picture = new Picture();
     private final JScrollPane pictureScroll = Ui.scroll(picture);
-    /** Fills the editor's text pane with the response, for when there is no browser. */
-    private final Runnable plainFill;
     private final Timer resized;
 
     private Settings settings;
     private HttpService service;
     private HttpMessage request, response;
-    /** What the view shows or is having drawn: the response, the size and the settings it was asked under. */
+    /** What the view shows or is having drawn: the response, the width and the settings it was asked under. */
     private String shown;
-    private RenderBrowser.Page drawing;
+    /** The page the view has open in the browser, or is having opened. */
+    private RenderBrowser.Page page;
 
-    RenderView(JComponent plainPane, Runnable plainFill) {
+    RenderView() {
         super(new BorderLayout());
-        this.plainFill = plainFill;
         waiting.setHorizontalAlignment(SwingConstants.CENTER);
         waiting.setForeground(Theme.MUTED);
         JPanel wait = new JPanel(new BorderLayout());
         wait.setBackground(Theme.CONTENT);
         wait.add(waiting, BorderLayout.CENTER);
-        note.setEditable(false);
-        note.setFocusable(false);
-        note.setLineWrap(true);
-        note.setWrapStyleWord(true);
-        note.setFont(Ui.PLAIN);
-        note.setForeground(Theme.MUTED);
-        note.setBackground(Theme.BG);
-        note.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
-        note.setVisible(false);
         pictureScroll.setBorder(null);
         pictureScroll.getViewport().setBackground(Color.WHITE);
-        JScrollPane plain = Ui.scroll(plainPane);
-        plain.setBorder(null);
         body.add(wait, WAIT);
         body.add(pictureScroll, PICTURE);
-        body.add(plain, PLAIN);
-        add(note, BorderLayout.NORTH);
         add(body, BorderLayout.CENTER);
         setBorder(BorderFactory.createLineBorder(Ui.GRID));
 
@@ -130,76 +112,64 @@ final class RenderView extends JPanel {
         release();
     }
 
-    /** Let go of the picture, and of a page still being drawn. Nothing is held until the view is looked at again. */
+    /** Let go of the page and its picture. Nothing is held until the view is looked at again. */
     private void release() {
         resized.stop();
-        if (drawing != null) { drawing.cancel(); drawing = null; }
+        if (page != null) { page.cancel(); page = null; }
         shown = null;
         picture.set(null, 1);
     }
 
     private void refresh() {
         if (response == null || !isShowing()) return;
-        // Room is kept for the scroll bar a long page brings, so that it does not push the page sideways.
-        int width = body.getWidth() - pictureScroll.getVerticalScrollBar().getPreferredSize().width, height = body.getHeight();
-        if (width <= 0 || height <= 0) { SwingUtilities.invokeLater(() -> { if (shown == null && body.getWidth() > 0) refresh(); }); return; }
-        if (response.body().length == 0 || response.body().length > MAX_BODY) { plain(null); return; }
+        // Room is kept for the scroll bar, so that it does not push the page sideways.
+        int width = body.getWidth() - pictureScroll.getVerticalScrollBar().getPreferredSize().width;
+        if (width <= 0 || body.getHeight() <= 0) { SwingUtilities.invokeLater(() -> { if (shown == null && body.getWidth() > 0) refresh(); }); return; }
         boolean fetch = settings != null && settings.getBool("render.allowHttp", true);
         boolean noSandbox = settings != null && settings.getBool(BrowserFlags.NO_SANDBOX, false);
         double scale = scale();
         String key = System.identityHashCode(response) + "|" + response.length() + "|" + System.identityHashCode(request) + "|" + service
-                + "|" + width + "x" + height + "@" + scale + "|" + fetch + "|" + noSandbox;
+                + "|" + width + "@" + scale + "|" + fetch + "|" + noSandbox;
         if (key.equals(shown)) return;
-        if (drawing != null) drawing.cancel();
+        if (page != null) { page.cancel(); page = null; }
         shown = key;
+        if (!RenderBrowser.shows(response) || response.body().length > MAX_BODY) { failed(null); return; }
         String url = RenderBrowser.addressOf(service, request);
         // A response with nowhere it came from still has to stand somewhere for the browser to show it.
-        RenderBrowser.Page page = new RenderBrowser.Page(url == null ? "http://response.invalid/" : url, response, width, height, scale, fetch);
-        drawing = page;
-        if (picture.image == null) { waiting.setText("Rendering…"); note.setVisible(false); cards.show(body, WAIT); }
+        RenderBrowser.Page opened = new RenderBrowser.Page(url == null ? "http://response.invalid/" : url, response, width, scale, fetch);
+        // The page stays open while the view looks at it, and says so each time it has changed.
+        opened.watch(shot -> SwingUtilities.invokeLater(() -> { if (page == opened) picture.set(shot.image, shot.scale); }));
+        page = opened;
+        if (picture.image == null) { waiting.setText("Loading…"); waiting.setToolTipText(null); cards.show(body, WAIT); }
         Settings st = settings;
         DRAWING.execute(() -> {
             RenderBrowser.Shot shot = null;
             RenderBrowser.Unavailable why = null;
-            try { shot = RenderBrowser.render(page, st); }
+            try { shot = RenderBrowser.render(opened, st); }
             catch (RenderBrowser.Unavailable e) { why = e; }
             catch (RuntimeException e) { why = null; }
             RenderBrowser.Shot got = shot;
-            RenderBrowser.Unavailable failed = why;
+            RenderBrowser.Unavailable not = why;
             SwingUtilities.invokeLater(() -> {
-                if (drawing != page) return;   // the view has moved on, or is hidden
-                drawing = null;
-                if (got != null) picture(got);
-                else plain(failed);
+                if (page != opened) { opened.cancel(); return; }   // the view has moved on, or is hidden
+                if (got == null) { opened.cancel(); page = null; failed(not); return; }
+                picture.set(got.image, got.scale);
+                pictureScroll.getViewport().setViewPosition(new java.awt.Point(0, 0));
+                cards.show(body, PICTURE);
             });
         });
     }
 
-    private void picture(RenderBrowser.Shot shot) {
-        picture.set(shot.image, shot.scale);
-        pictureScroll.getViewport().setViewPosition(new java.awt.Point(0, 0));
-        note(shot.cut ? "The page is longer than is drawn here." : null);
-        cards.show(body, PICTURE);
-    }
-
-    /** Show the response with the text pane: no browser drew it. */
-    private void plain(RenderBrowser.Unavailable why) {
+    /** No page is shown for this response. Why is in the tip, for whoever looks for it. */
+    private void failed(RenderBrowser.Unavailable why) {
         picture.set(null, 1);
-        plainFill.run();
-        String says = null;
-        if (why != null) {
-            says = "Shown without styles, images or scripts: " + (why.page ? "the browser could not draw this response."
-                    : why.sandbox ? "the system does not permit the browser's sandbox. See Settings > Tools > Browser."
-                    : !RenderBrowser.available() ? "no browser is installed. Settings > Tools > Browser installs one."
-                    : "the browser could not be started.");
-        }
-        note(says);
-        cards.show(body, PLAIN);
-    }
-
-    private void note(String says) {
-        note.setText(says == null ? "" : says);
-        note.setVisible(says != null);
+        waiting.setText("Could not render");
+        waiting.setToolTipText(why == null ? null
+                : why.page ? "The browser does not show this response."
+                : why.sandbox ? "The system does not permit the browser's sandbox. See Settings > Tools > Browser."
+                : !RenderBrowser.available() ? "No browser is installed. Settings > Tools > Browser installs one."
+                : "The browser could not be started.");
+        cards.show(body, WAIT);
     }
 
     /** Screen dots to a unit of the window's own measure: 1 on an ordinary display, 2 on a dense one. */
