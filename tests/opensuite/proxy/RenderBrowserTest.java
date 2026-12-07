@@ -177,25 +177,30 @@ public final class RenderBrowserTest {
             Expect.isFalse(json.contains("X-Ctl"), "a value with a control character");
             Expect.isTrue(json.contains("\"name\":\"X-Ok\""), "the rest is kept");
         });
-        Harness.test("the suite's request for a resource carries the page's headers and its own framing", () -> {
-            Map<String, String> headers = new LinkedHashMap<>();
-            headers.put("User-Agent", "Browser/1");
-            headers.put("Referer", "http://app.example/");
-            headers.put("Cookie", "session=1");
-            headers.put("Sec-Purpose", "prefetch");
-            headers.put("Accept", "text/css");
-            headers.put("Host", "evil.example");
-            headers.put("Content-Length", "999");
-            headers.put("X-Split", "a\r\nInjected: 1");
-            HttpMessage m = RenderBrowser.request(RenderBrowser.Address.parse("http://app.example:8080/s.css?v=1"), "GET", headers, null);
+        Harness.test("the suite's request for a resource is its own, and says nothing a page chose", () -> {
+            HttpMessage m = RenderBrowser.request(RenderBrowser.Address.parse("http://app.example:8080/s.css?v=1"), "Browser/1");
             String text = new String(m.raw(), StandardCharsets.ISO_8859_1);
-            Expect.isTrue(text.startsWith("GET /s.css?v=1 HTTP/1.1\r\nHost: app.example:8080\r\n"), "the request line and the host of the address");
-            Expect.isTrue(text.contains("User-Agent: Browser/1\r\n") && text.contains("Accept: text/css\r\n"), "the browser's headers");
-            Expect.isFalse(text.contains("Cookie") || text.contains("Referer") || text.contains("Purpose"), "but no cookie, not where the page was seen, nor that it was asked for ahead of need");
-            Expect.isFalse(text.contains("evil.example") || text.contains("999") || text.contains("Injected"), "none that would change where it goes or how it is framed");
-            HttpMessage post = RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/api"), "POST", Map.of(), "a=b".getBytes(StandardCharsets.ISO_8859_1));
-            String posted = new String(post.raw(), StandardCharsets.ISO_8859_1);
-            Expect.isTrue(posted.contains("Content-Length: 3\r\n") && posted.endsWith("\r\n\r\na=b"), "a body is sent with its length");
+            Expect.equal(text, "GET /s.css?v=1 HTTP/1.1\r\nHost: app.example:8080\r\nCache-Control: max-age=0\r\nAccept-Language: en-US;q=0.9,en;q=0.8\r\nUser-Agent: Browser/1\r\n"
+                    + "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n"
+                    + "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+                    "a GET of the address with the same headers every time, and no body");
+            String odd = new String(RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/"), "Browser/1\r\nInjected: 1").raw(), StandardCharsets.ISO_8859_1);
+            Expect.isFalse(odd.contains("Injected") || odd.contains("User-Agent"), "a name for the browser that would add a line is left out");
+            Expect.isTrue(new String(RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/"), null).raw(), StandardCharsets.ISO_8859_1)
+                    .startsWith("GET / HTTP/1.1\r\nHost: app.example\r\n"), "with nothing known of the browser it is still a request");
+        });
+        Harness.test("where a response sends its reader on to is worked out from where it was asked for", () -> {
+            java.util.function.BiFunction<Integer, String, HttpMessage> answer = (status, to) ->
+                    new HttpMessage(("HTTP/1.1 " + status + " X\r\n" + (to == null ? "" : "Location: " + to + "\r\n") + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+            String at = "http://app.example:8080/a/b?c=1";
+            Expect.equal(RenderBrowser.moved(at, answer.apply(302, "/x")), "http://app.example:8080/x", "a path on the same host");
+            Expect.equal(RenderBrowser.moved(at, answer.apply(301, "y?z=2#frag")), "http://app.example:8080/a/y?z=2", "a relative one, without what follows a #");
+            Expect.equal(RenderBrowser.moved(at, answer.apply(307, "https://other.example/")), "https://other.example/", "a whole address");
+            Expect.equal(RenderBrowser.moved(at, answer.apply(308, "file:///etc/passwd")), "file:///etc/passwd", "an address of another kind is given as it is, and is refused where it is asked about");
+            Expect.equal(RenderBrowser.verdict("file:///etc/passwd", "Other", false, true, 0), RenderBrowser.Verdict.REFUSE, "as this one is");
+            Expect.isNull(RenderBrowser.moved(at, answer.apply(200, "/x")), "a response that is not a redirect sends nowhere");
+            Expect.isNull(RenderBrowser.moved(at, answer.apply(304, "/x")), "nor one that only says nothing changed");
+            Expect.isNull(RenderBrowser.moved(at, answer.apply(302, null)), "nor a redirect that does not say where");
         });
         Harness.test("the browser is started with no way out but through the suite", () -> {
             List<String> cmd = RenderBrowser.command("/opt/browser", java.nio.file.Path.of("/tmp/p"), 4321, null);
@@ -397,6 +402,48 @@ public final class RenderBrowserTest {
                 Expect.isTrue(lower.contains("\nuser-agent:") && !lower.contains("headless"), "as a browser with a window would ask: " + head);
                 String worker = server.heads.get("/w2.js");
                 Expect.isTrue(worker != null && worker.toLowerCase(java.util.Locale.ROOT).contains("\nuser-agent: mozilla"), "a worker's script included: " + worker);
+            });
+
+            Harness.test("only a GET of the suite's own making is sent for a page, and the suite follows where it leads", () -> {
+                RenderBrowser.forget();
+                server.seen.clear();
+                server.heads.clear();
+                server.page("/told.txt", "text/plain", "told");
+                server.page("/moved", "302", "/moved2");
+                server.page("/moved2", "302", "/arrived.txt");
+                server.page("/arrived.txt", "text/plain", "arrived");
+                String green = ".style.background='rgb(0,128,0)'";
+                String asks = "<!doctype html><body style='margin:0;background:#fff'>" + box("fetch") + box("hop") + box("script") + box("js") + "<script>"
+                        + "fetch('/told.txt',{headers:{'X-Page':'1','Accept-Language':'xx-page'}}).then(function(r){return r.text()}).then(function(t){if(t=='told')document.getElementById('fetch')" + green + "});"
+                        + "fetch('/moved').then(function(r){return r.text().then(function(t){if(t=='arrived'&&!r.redirected&&r.url.indexOf('/moved')>0)document.getElementById('hop')" + green + "})});"
+                        + "fetch('/posted',{method:'POST',body:'a=b'}).then(function(){},function(){document.getElementById('script')" + green + "});"
+                        + "fetch('/put',{method:'PUT',body:'a'}).then(function(){},function(){return fetch('/head',{method:'HEAD'})}).then(function(){},function(){document.getElementById('js')" + green + "});"
+                        + "</script>";
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html(asks), 400, 1, true), settings);
+                Expect.equal(at(shot, "fetch"), GREEN, "a GET the page makes is answered");
+                String head = server.heads.getOrDefault("/told.txt", "").toLowerCase(java.util.Locale.ROOT);
+                Expect.isFalse(head.contains("x-page") || head.contains("xx-page"), "without the headers the page gave it: " + head);
+                Expect.isTrue(head.contains("\nsec-fetch-dest: document") && head.contains("\ncache-control: max-age=0") && head.contains("\naccept: text/html,"),
+                        "as the suite asks for anything: " + head);
+                Expect.equal(at(shot, "hop"), GREEN, "a redirect is followed for the page, which sees the last response at the address it asked for");
+                Expect.isTrue(server.seen.contains("/moved") && server.seen.contains("/moved2") && server.seen.contains("/arrived.txt"), "each step asked for by the suite: " + server.seen);
+                Expect.equal(at(shot, "script"), GREEN, "a POST fails for the page");
+                Expect.equal(at(shot, "js"), GREEN, "as do a PUT and a HEAD");
+                Expect.isFalse(server.seen.contains("/posted") || server.seen.contains("/put") || server.seen.contains("/head"), "and none of them is sent: " + server.seen);
+                server.seen.clear();
+                String direct = "<!doctype html><body style='margin:0;background:#fff'>" + box("fetch") + "<script>"
+                        + "fetch('/arrived.txt').then(function(r){return r.text()}).then(function(t){if(t=='arrived')document.getElementById('fetch')" + green + "})</script>";
+                RenderBrowser.Shot second = render(new RenderBrowser.Page(url, html(direct), 400, 1, false), settings);
+                Expect.equal(at(second, "fetch"), GREEN, "where a redirect ended is kept at its own address");
+                Expect.equal(server.seen.toString(), "[]", "so it is not asked for again");
+                String again = "<!doctype html><body style='margin:0;background:#fff'>" + box("hop") + "<script>"
+                        + "fetch('/moved').then(function(r){return r.text()}).then(function(t){if(t=='arrived')document.getElementById('hop')" + green + "})</script>";
+                RenderBrowser.Shot off = render(new RenderBrowser.Page(url, html(again), 400, 1, false), settings);
+                Expect.equal(at(off, "hop"), WHITE, "the redirect itself is not kept: with requests off there is nothing at its address");
+                Expect.equal(server.seen.toString(), "[]", "and nothing is sent");
+                RenderBrowser.Shot on = render(new RenderBrowser.Page(url, html(again), 400, 1, true), settings);
+                Expect.equal(at(on, "hop"), GREEN, "with requests on it is followed again");
+                Expect.isTrue(server.seen.contains("/moved") && server.seen.contains("/arrived.txt"), "every step of it: " + server.seen);
             });
 
             Harness.test("what was fetched for a page before is not fetched again, and is all a page gets with requests off", () -> {

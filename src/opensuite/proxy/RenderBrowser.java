@@ -391,29 +391,75 @@ public final class RenderBrowser {
         return true;
     }
 
-    /** The request the suite sends for one the page made. */
-    static HttpMessage request(Address a, String method, Map<String, String> headers, byte[] body) {
+    /**
+     * The request the suite sends for an address a page named. It is the same
+     * whatever the page asked for and however: a GET that says nothing the
+     * page chose, so that a page decides which address is fetched and no more.
+     *
+     * @param userAgent  what the browser calls itself, or null
+     */
+    static HttpMessage request(Address a, String userAgent) {
         StringBuilder b = new StringBuilder();
-        b.append(token(method) ? method : "GET").append(' ').append(a.target).append(" HTTP/1.1\r\n");
+        b.append("GET ").append(a.target).append(" HTTP/1.1\r\n");
         b.append("Host: ").append(a.hostHeader()).append("\r\n");
-        boolean encoding = false;
-        for (Map.Entry<String, String> h : headers.entrySet()) {
-            String name = h.getKey(), value = h.getValue();
-            String n = name.toLowerCase(Locale.ROOT);
-            if (n.equals("host") || n.equals("content-length") || n.equals("connection") || n.equals("transfer-encoding")
-                    || !token(name) || value == null || !plain(value)) continue;
-            // A page that is only being looked at is not signed in, and does not say where it was seen.
-            if (n.equals("cookie") || n.equals("referer")) continue;
-            // Nor that it was asked for ahead of need.
-            if (n.equals("sec-purpose") || n.equals("purpose")) continue;
-            if (n.equals("accept-encoding")) encoding = true;
-            b.append(name).append(": ").append(value).append("\r\n");
-        }
-        if (!encoding) b.append("Accept-Encoding: gzip, deflate\r\n");
-        if (body != null && body.length > 0) b.append("Content-Length: ").append(body.length).append("\r\n");
+        b.append("Cache-Control: max-age=0\r\n");
+        b.append("Accept-Language: en-US;q=0.9,en;q=0.8\r\n");
+        if (userAgent != null && plain(userAgent)) b.append("User-Agent: ").append(userAgent).append("\r\n");
+        b.append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n");
+        b.append("Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\n");
+        b.append("Accept-Encoding: gzip, deflate\r\n");
         b.append("Connection: close\r\n\r\n");
-        byte[] head = b.toString().getBytes(StandardCharsets.ISO_8859_1);
-        return new HttpMessage(body == null || body.length == 0 ? head : Bytes.concat(head, body));
+        return new HttpMessage(b.toString().getBytes(StandardCharsets.ISO_8859_1));
+    }
+
+    /** How many times one request of a page is sent on before it is given up. */
+    static final int MAX_HOPS = 10;
+
+    /**
+     * Where a response sends its reader on to, or null when it does not. An
+     * address this cannot make sense of is given back as written, to be refused.
+     */
+    static String moved(String at, HttpMessage response) {
+        int status = response.statusCode();
+        if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) return null;
+        String to = response.header("Location");
+        if (to == null || to.isBlank()) return null;
+        to = to.trim();
+        int hash = to.indexOf('#');
+        if (hash >= 0) to = to.substring(0, hash);
+        try { return new java.net.URI(at).resolve(to).toString(); }
+        catch (Exception e) { return to; }
+    }
+
+    /**
+     * Fetch an address for a page, following where it is sent on. The suite
+     * follows, not the browser, so the page gets the last response at the
+     * address it asked for. Each address on the way is asked about as the
+     * first was, and only the last response is kept, at its own address.
+     * Null when nothing came of it.
+     */
+    static HttpMessage fetched(String url, String userAgent, int ownPort) {
+        String at = url;
+        for (int hop = 0; hop <= MAX_HOPS; hop++) {
+            if (hop > 0 && verdict(at, "Other", false, true, ownPort) != Verdict.FETCH) return null;
+            Address a = Address.parse(at);
+            if (a == null) return null;
+            HttpClient.Options opt = new HttpClient.Options();
+            // A picture is not waited on for as long as a request the tester sent; 0 in the settings is no limit at all.
+            opt.connectTimeoutMs = opt.connectTimeoutMs <= 0 ? 10_000 : Math.min(opt.connectTimeoutMs, 10_000);
+            opt.readTimeoutMs = opt.readTimeoutMs <= 0 ? 15_000 : Math.min(opt.readTimeoutMs, 15_000);
+            opt.followRedirects = false;   // followed here, so that each address is asked about
+            HttpClient.Result got = new HttpClient().send(a.service(), request(a, userAgent), opt);
+            if (!got.ok()) return null;
+            String next = moved(at, got.response);
+            if (next == null) {
+                // What an address answered first is what it is kept as.
+                if (hop == 0 || kept(at) == null) keep(at, got.response);
+                return got.response;
+            }
+            at = next;
+        }
+        return null;
     }
 
     // ---- the browser ----
@@ -927,8 +973,10 @@ public final class RenderBrowser {
             tell(r, session, "Fetch.fulfillRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"responseCode\":204,\"responseHeaders\":[]}");
             return;
         }
+        // Only a GET is ever made for a page, and it is the suite's own: a request of another kind is not sent.
+        if (v == Verdict.FETCH && method != null && !method.equals("GET")) v = Verdict.REFUSE;
         // What was fetched for a page before is not fetched again, and is all there is with additional requests off.
-        HttpMessage had = v == Verdict.FETCH && (method == null || method.equals("GET")) ? kept(url) : null;
+        HttpMessage had = v == Verdict.FETCH ? kept(url) : null;
         if (had != null) {
             j.inFlight.incrementAndGet();
             FETCHERS.execute(() -> {
@@ -942,38 +990,13 @@ public final class RenderBrowser {
             return;
         }
         j.requests.incrementAndGet();
-        Map<String, String> headers = new java.util.LinkedHashMap<>();
-        JsonValue hs = req.get("headers");
-        if (hs != null && hs.isObject()) for (String k : hs.keys()) headers.put(k, text(hs.get(k)));
-        // Every request says the same of the browser, a worker's script too, which the browser hands over without.
-        if (r.userAgent != null) {
-            headers.keySet().removeIf(k -> k.equalsIgnoreCase("User-Agent"));
-            headers.put("User-Agent", r.userAgent);
-        }
-        String post = text(req.get("postData"));
-        JsonValue more = req.get("hasPostData");
-        boolean hasBody = more != null && more.isBoolean() && more.asBoolean();
         j.inFlight.incrementAndGet();
         FETCHERS.execute(() -> {
             try {
                 if (j.done || r.closed) return;
-                byte[] body = post == null ? null : post.getBytes(StandardCharsets.UTF_8);
-                if (body == null && hasBody) {
-                    JsonValue got = ask(r, session, "Fetch.getRequestPostData", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\"}");
-                    String data = got == null ? null : text(got.get("postData"));
-                    JsonValue b64 = got == null ? null : got.get("base64Encoded");
-                    if (data != null) body = b64 != null && b64.isBoolean() && b64.asBoolean() ? Base64.getDecoder().decode(data) : data.getBytes(StandardCharsets.UTF_8);
-                }
-                Address a = Address.parse(url);
-                HttpClient.Options opt = new HttpClient.Options();
-                // A picture is not waited on for as long as a request the tester sent; 0 in the settings is no limit at all.
-                opt.connectTimeoutMs = opt.connectTimeoutMs <= 0 ? 10_000 : Math.min(opt.connectTimeoutMs, 10_000);
-                opt.readTimeoutMs = opt.readTimeoutMs <= 0 ? 15_000 : Math.min(opt.readTimeoutMs, 15_000);
-                opt.followRedirects = false;   // the browser follows them, and each hop is asked about here
-                HttpClient.Result got = new HttpClient().send(a.service(), request(a, method == null ? "GET" : method, headers, body), opt);
-                if (got.ok() && (method == null || method.equals("GET"))) keep(url, got.response);
+                HttpMessage got = fetched(url, r.userAgent, r.ownPort);
                 if (j.done || r.closed) return;
-                if (got.ok()) fulfil(r, session, id, got.response, false);
+                if (got != null) fulfil(r, session, id, got, false);
                 else tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
             } catch (Exception e) {
                 tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
