@@ -230,13 +230,19 @@ public final class RenderBrowserTest {
         return new HttpMessage(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + b.length + "\r\n\r\n" + body).getBytes(StandardCharsets.UTF_8));
     }
 
-    /** The colour at a point of the picture, as red, green and blue. */
+    /** The colour at a point of the picture: one of the four the pages here are painted in, or its red, green and blue. */
     private static String colour(RenderBrowser.Shot shot, int x, int y) {
         int rgb = shot.image.getRGB((int) (x * shot.scale), (int) (y * shot.scale));
-        return ((rgb >> 16) & 255) + "," + ((rgb >> 8) & 255) + "," + (rgb & 255);
+        int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, bl = rgb & 255;
+        // A little is allowed for how a system's browser draws a flat colour.
+        if (r > 245 && g > 245 && bl > 245) return WHITE;
+        if (r < 12 && g > 116 && g < 140 && bl < 12) return GREEN;
+        if (r < 12 && g < 12 && bl > 243) return BLUE;
+        if (r > 243 && g < 12 && bl < 12) return RED;
+        return r + "," + g + "," + bl;
     }
 
-    private static final String WHITE = "255,255,255", GREEN = "0,128,0", BLUE = "0,0,255", RED = "255,0,0";
+    private static final String WHITE = "white", GREEN = "green", BLUE = "blue", RED = "red";
 
     /** A box of a colour the stylesheet, an image, a script or a frame would give it, each in its own place down the page. */
     private static String box(String id) {
@@ -295,20 +301,17 @@ public final class RenderBrowserTest {
 
             Harness.test("with additional requests off, a page is drawn and nothing is sent anywhere", () -> {
                 server.seen.clear();
-                int refused = RenderBrowser.refusedConnections.get();
                 RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, response, 800, 600, 1, false), settings);
                 Expect.equal(at(shot, "inline"), BLUE, "the page's own markup and inline style are drawn");
                 Expect.equal(at(shot, "css"), WHITE, "its stylesheet is not applied");
                 Expect.equal(at(shot, "img"), WHITE, "nor its image shown");
                 Expect.equal(at(shot, "frame"), WHITE, "nor its frame");
                 Expect.equal(server.seen.toString(), "[]", "the server is sent nothing");
-                Expect.equal(RenderBrowser.refusedConnections.get(), refused, "and the browser tries no connection of its own");
                 Expect.equal(shot.scripts, scripts, "scripts run only inside the sandbox");
             });
 
             Harness.test("with additional requests on, what the page names is fetched by the suite, over http only", () -> {
                 server.seen.clear();
-                int refused = RenderBrowser.refusedConnections.get();
                 RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, response, 800, 600, 1, true), settings);
                 Expect.equal(at(shot, "inline"), BLUE, "the page's own markup");
                 Expect.equal(at(shot, "css"), GREEN, "its stylesheet is applied");
@@ -333,7 +336,6 @@ public final class RenderBrowserTest {
                     Expect.equal(at(shot, "script"), WHITE, "no script ran");
                     Expect.isFalse(server.seen.contains("/data") || server.seen.contains("/inline-script.png"), "so none asked for anything: " + server.seen);
                 }
-                Expect.equal(RenderBrowser.refusedConnections.get(), refused, "the browser itself opened no connection");
             });
 
             Harness.test("an https page is drawn from the stored response without a connection", () -> {

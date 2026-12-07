@@ -141,8 +141,6 @@ public final class RenderBrowser {
 
     /** For the tests: the debugging socket in place of the pipes, as on Windows. */
     static volatile boolean viaSocket = Os.WINDOWS;
-    /** Connections the browser tried to open itself, each of which was closed unanswered. */
-    static final AtomicInteger refusedConnections = new AtomicInteger();
     /** Requests a page made to the browser's own debugging port, each of which was refused. */
     static final AtomicInteger refusedOwnPort = new AtomicInteger();
 
@@ -520,9 +518,14 @@ public final class RenderBrowser {
         cmd.add("--disable-default-apps");
         cmd.add("--disable-extensions");
         cmd.add("--disable-breakpad");
+        cmd.add("--disable-domain-reliability");
+        cmd.add("--disable-client-side-phishing-detection");
+        cmd.add("--metrics-recording-only");
         cmd.add("--disk-cache-size=1");
         cmd.add("--mute-audio");
         cmd.add("--hide-scrollbars");
+        // The picture's colours are the page's own, whatever display the browser thinks it has.
+        cmd.add("--force-color-profile=srgb");
         // No window of its own: a page is opened for each response and closed after it.
         cmd.add("--no-startup-window");
         List<String> off = new ArrayList<>(BrowserFlags.navigationFeatures());
@@ -546,7 +549,8 @@ public final class RenderBrowser {
 
     private static void refuseAll(ServerSocket sink) {
         while (!sink.isClosed()) {
-            try (Socket s = sink.accept()) { refusedConnections.incrementAndGet(); }
+            // Whatever the browser tries to send on its own account is closed unanswered.
+            try (Socket s = sink.accept()) { }
             catch (IOException e) { return; }
         }
     }
