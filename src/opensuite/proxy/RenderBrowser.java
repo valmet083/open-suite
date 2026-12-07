@@ -407,7 +407,7 @@ public final class RenderBrowser {
         if (userAgent != null && plain(userAgent)) b.append("User-Agent: ").append(userAgent).append("\r\n");
         b.append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n");
         b.append("Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\n");
-        b.append("Accept-Encoding: gzip, deflate\r\n");
+        b.append("Accept-Encoding: gzip, deflate, br\r\n");
         b.append("Connection: close\r\n\r\n");
         return new HttpMessage(b.toString().getBytes(StandardCharsets.ISO_8859_1));
     }

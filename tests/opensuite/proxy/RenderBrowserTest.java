@@ -182,7 +182,7 @@ public final class RenderBrowserTest {
             String text = new String(m.raw(), StandardCharsets.ISO_8859_1);
             Expect.equal(text, "GET /s.css?v=1 HTTP/1.1\r\nHost: app.example:8080\r\nCache-Control: max-age=0\r\nAccept-Language: en-US;q=0.9,en;q=0.8\r\nUser-Agent: Browser/1\r\n"
                     + "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n"
-                    + "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+                    + "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
                     "a GET of the address with the same headers every time, and no body");
             String odd = new String(RenderBrowser.request(RenderBrowser.Address.parse("https://app.example/"), "Browser/1\r\nInjected: 1").raw(), StandardCharsets.ISO_8859_1);
             Expect.isFalse(odd.contains("Injected") || odd.contains("User-Agent"), "a name for the browser that would add a line is left out");
