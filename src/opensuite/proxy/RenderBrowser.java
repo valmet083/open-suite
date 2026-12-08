@@ -323,22 +323,32 @@ public final class RenderBrowser {
         if (url == null || response == null) return;
         String key = listedAs(url);
         if (key == null) return;
+        opensuite.core.ProjectStore to;
         synchronized (KEPT) {
             if (began != era) return;
-            Kept k = null;
-            opensuite.core.ProjectStore to = response == TOO_LARGE ? null : disk();
-            if (to != null) {
-                try {
-                    if (to.path().toFile().getUsableSpace() - response.length() < DISK_SPARE) return;
-                    k = new Kept(key, null, to, to.append(opensuite.core.ProjectStore.BODY, response.raw()), response.length());
-                } catch (IOException | RuntimeException e) {
-                    Debug.log("render: could not write what a page fetched: " + e);
-                    return;
-                }
-            } else {
-                k = new Kept(key, response, null, 0, response.length());
-                if (k.cost > KEEP_BYTES) return;
+            to = response == TOO_LARGE ? null : disk();
+        }
+        Kept k;
+        if (to != null) {
+            // Written outside the lock: the browser's reader asks what is listed, and is not to wait on the disk.
+            // A thread that has been told to stop would close the file under everyone by writing to it.
+            boolean stopped = Thread.interrupted();
+            try {
+                if (to.path().toFile().getUsableSpace() - response.length() < DISK_SPARE) return;
+                k = new Kept(key, null, to, to.append(opensuite.core.ProjectStore.BODY, response.raw()), response.length());
+            } catch (IOException | RuntimeException e) {
+                Debug.log("render: could not write what a page fetched: " + e);
+                return;
+            } finally {
+                if (stopped) Thread.currentThread().interrupt();
             }
+        } else {
+            k = new Kept(key, response, null, 0, response.length());
+            if (k.cost > KEEP_BYTES) return;
+        }
+        synchronized (KEPT) {
+            // Forgotten while it was being written: the file it went to is gone with the rest.
+            if (began != era) return;
             Kept was = KEPT.put(key, k);
             keptCost += k.cost - (was == null ? 0 : was.cost);
             long most = keepIn != null ? KEEP_LISTED : KEEP_BYTES;
@@ -405,6 +415,7 @@ public final class RenderBrowser {
         if (a == null) return Verdict.REFUSE;   // file:, jar:, ftp:, anything but http and https
         // A response from nowhere stands at a name that is no one's: what it names beside itself is not looked up.
         String named = a.host.toLowerCase(Locale.ROOT);
+        while (named.endsWith(".")) named = named.substring(0, named.length() - 1);
         if (named.equals("invalid") || named.endsWith(".invalid")) return Verdict.REFUSE;
         // By the port alone: this machine has more names and numbers than can be listed.
         if (ownPort > 0 && a.port == ownPort) { refusedOwnPort.incrementAndGet(); return Verdict.REFUSE; }
@@ -534,7 +545,7 @@ public final class RenderBrowser {
         int most = maxFetched();
         if (response.body().length > most) throw new TooLarge();
         String how = response.header("Content-Encoding");
-        if (how == null || response.body().length == 0) return response;
+        if (how == null || response.body().length == 0 || asSent(how)) return response;
         byte[] plain;
         try {
             plain = HttpClient.decodeBody(how, response.body(), most);
@@ -550,6 +561,15 @@ public final class RenderBrowser {
         m.removeHeader("Content-Encoding");
         m.setBody(plain);
         return m;
+    }
+
+    /** Whether a Content-Encoding names no packing at all: nothing, or "identity". */
+    static boolean asSent(String encoding) {
+        for (String part : encoding.split(",")) {
+            String e = part.strip();
+            if (!e.isEmpty() && !e.equalsIgnoreCase("identity")) return false;
+        }
+        return true;
     }
 
     private static byte[] answerOf(String requestId, HttpMessage m, boolean page) {
@@ -1027,7 +1047,7 @@ public final class RenderBrowser {
                 startOnSocket(r, cmd);
             }
             // The suite began to exit while the browser was coming up: it is not left running.
-            if (r.cleared.get()) {
+            if (r.cleared.get() || exiting) {
                 r.process.destroyForcibly();
                 try { r.process.waitFor(2, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
                 cleared(r);
@@ -1324,12 +1344,22 @@ public final class RenderBrowser {
         STARTED.remove(r);
     }
 
+    /**
+     * No more of a page's requests are sent. Those waiting their turn are dropped; those that are out end when their
+     * connections are closed. Their threads are not interrupted: one that was writing what it fetched to the file of
+     * kept responses would close that file for every page.
+     */
+    private static void stop(java.util.concurrent.ThreadPoolExecutor fetchers) {
+        fetchers.shutdown();
+        fetchers.getQueue().clear();
+    }
+
     /** The browser is no more: whoever waits on it is answered, and each view still looking at a page of it is told. */
     private static void gone(Running r) {
         r.told.completeExceptionally(new IOException("the browser closed"));
         for (Job j : new ArrayList<>(r.contexts.values())) {
             j.loaded.completeExceptionally(new IOException("the browser closed"));
-            j.fetchers.shutdownNow();
+            stop(j.fetchers);
             for (Socket s : j.connections) try { s.close(); } catch (IOException ignored) { }
             if (j.live && !exiting) FRAMES.execute(() -> j.page.lost(false));
         }
@@ -1369,6 +1399,9 @@ public final class RenderBrowser {
         } catch (OutOfMemoryError e) {
             // A message there was no room for: the browser is closed, and started again for the next page.
             Debug.log("render browser: no memory for what it sent");
+            Thread closes = new Thread(() -> close(r), "opensuite-render-close");
+            closes.setDaemon(true);
+            closes.start();
         } finally {
             r.closed = true;
             for (CompletableFuture<JsonValue> f : r.asked.values()) f.completeExceptionally(new IOException("the browser closed"));
@@ -1599,10 +1632,14 @@ public final class RenderBrowser {
     private static void fulfil(Running r, String session, String id, HttpMessage response, boolean page) {
         int room = 0;
         try {
-            HttpMessage whole = unpacked(response);
             // Only so much is on its way to the browser at once: counted as it is written out, three times its size.
-            room = megabytes(whole.body().length);
+            // One that is packed is counted as the most it may unpack to until it has been, so that one unpacks at a time.
+            String how = response.header("Content-Encoding");
+            room = megabytes(how == null || asSent(how) ? response.body().length : maxFetched());
             HANDING.acquireUninterruptibly(room);
+            HttpMessage whole = unpacked(response);
+            int needs = megabytes(whole.body().length);
+            if (needs < room) { HANDING.release(room - needs); room = needs; }
             try {
                 ask(r, session, "Fetch.fulfillRequest", answerOf(id, whole, page), 15_000);
             } catch (Exception e) {
@@ -1700,7 +1737,7 @@ public final class RenderBrowser {
         j.done = true;
         r.jobs.values().removeIf(other -> other == j);
         r.contexts.values().removeIf(other -> other == j);
-        j.fetchers.shutdownNow();
+        stop(j.fetchers);
         for (Socket s : j.connections) try { s.close(); } catch (IOException ignored) { }
         if (!r.closed && j.context != null) tell(r, null, "Target.disposeBrowserContext", "{\"browserContextId\":\"" + Cdp.jsonEscape(j.context) + "\"}");
         lastUsed = System.currentTimeMillis();

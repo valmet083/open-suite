@@ -105,6 +105,13 @@ final class RenderView extends JPanel {
     }
 
     private java.awt.Window window;
+
+    /** Taken out of its window, the view no longer listens to it: the window would hold it, and its response, for good. */
+    @Override public void removeNotify() {
+        if (window != null) window.removeWindowStateListener(iconified);
+        window = null;
+        super.removeNotify();
+    }
     private final java.awt.event.WindowStateListener iconified = e -> { if (looking()) refresh(); else release(); };
 
     /** Whether the view is on screen: showing, in a window that has not been put away as an icon. */
