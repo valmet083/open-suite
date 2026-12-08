@@ -68,6 +68,8 @@ final class RenderView extends JPanel {
     private String shown;
     /** The page the view has open in the browser, or is having opened. */
     private RenderBrowser.Page page;
+    /** When a page was last asked for again because the browser closed under it. */
+    private long lostAt;
 
     RenderView() {
         super(new BorderLayout());
@@ -87,7 +89,7 @@ final class RenderView extends JPanel {
         resized = new Timer(300, e -> refresh());
         resized.setRepeats(false);
         addComponentListener(new ComponentAdapter() {
-            @Override public void componentResized(ComponentEvent e) { if (shown != null) resized.restart(); }
+            @Override public void componentResized(ComponentEvent e) { if (response != null) resized.restart(); }
         });
         addHierarchyListener(e -> {
             if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) == 0) return;
@@ -128,17 +130,36 @@ final class RenderView extends JPanel {
         boolean fetch = settings != null && settings.getBool("render.allowHttp", true);
         boolean noSandbox = settings != null && settings.getBool(BrowserFlags.NO_SANDBOX, false);
         double scale = scale();
-        String key = System.identityHashCode(response) + "|" + response.length() + "|" + System.identityHashCode(request) + "|" + service
+        // By what the response says, not which one it is: the editor changes a message in place.
+        String key = java.util.Arrays.hashCode(response.raw()) + "|" + response.length() + "|" + System.identityHashCode(request) + "|" + service
                 + "|" + width + "@" + scale + "|" + fetch + "|" + noSandbox;
         if (key.equals(shown)) return;
         if (page != null) { page.cancel(); page = null; }
         shown = key;
-        if (!RenderBrowser.shows(response) || response.body().length > MAX_BODY) { failed(null); return; }
+        if (!RenderBrowser.shows(response) || response.body().length > MAX_BODY) { failed((String) null); return; }
         String url = RenderBrowser.addressOf(service, request);
         // A response with nowhere it came from still has to stand somewhere for the browser to show it.
-        RenderBrowser.Page opened = new RenderBrowser.Page(url == null ? "http://response.invalid/" : url, response, width, scale, fetch);
+        // The page is given the response as it is now: the editor may change its own while the page is open.
+        RenderBrowser.Page opened = new RenderBrowser.Page(url == null ? "http://response.invalid/" : url, response.copy(), width, scale, fetch);
         // The page stays open while the view looks at it, and says so each time it has changed.
-        opened.watch(shot -> SwingUtilities.invokeLater(() -> { if (page == opened) picture.set(shot.image, shot.scale); }));
+        boolean[] changed = { false };
+        opened.watch(shot -> SwingUtilities.invokeLater(() -> {
+            if (page != opened) return;
+            changed[0] = true;
+            picture.set(shot.image, shot.scale);
+        }));
+        // A page the browser closed under is asked for again, unless that has only just happened.
+        // One that brought its own part of the browser down would do so again, and is not.
+        opened.whenLost(own -> SwingUtilities.invokeLater(() -> {
+            if (page != opened) return;
+            opened.cancel();
+            page = null;
+            long now = System.currentTimeMillis();
+            if (own || now - lostAt < 10_000) { failed(own ? "The browser does not show this response." : null); return; }
+            lostAt = now;
+            shown = null;
+            refresh();
+        }));
         page = opened;
         if (picture.image == null) { waiting.setText("Loading…"); waiting.setToolTipText(null); cards.show(body, WAIT); }
         Settings st = settings;
@@ -153,7 +174,8 @@ final class RenderView extends JPanel {
             SwingUtilities.invokeLater(() -> {
                 if (page != opened) { opened.cancel(); return; }   // the view has moved on, or is hidden
                 if (got == null) { opened.cancel(); page = null; failed(not); return; }
-                picture.set(got.image, got.scale);
+                // A later picture that is already here is not put back to the first.
+                if (!changed[0]) picture.set(got.image, got.scale);
                 pictureScroll.getViewport().setViewPosition(new java.awt.Point(0, 0));
                 cards.show(body, PICTURE);
             });
@@ -162,13 +184,17 @@ final class RenderView extends JPanel {
 
     /** No page is shown for this response. Why is in the tip, for whoever looks for it. */
     private void failed(RenderBrowser.Unavailable why) {
-        picture.set(null, 1);
-        waiting.setText("Could not render");
-        waiting.setToolTipText(why == null ? null
+        failed(why == null ? null
                 : why.page ? "The browser does not show this response."
                 : why.sandbox ? "The system does not permit the browser's sandbox. See Settings > Tools > Browser."
                 : !RenderBrowser.available() ? "No browser is installed. Settings > Tools > Browser installs one."
                 : "The browser could not be started.");
+    }
+
+    private void failed(String why) {
+        picture.set(null, 1);
+        waiting.setText("Could not render");
+        waiting.setToolTipText(why);
         cards.show(body, WAIT);
     }
 

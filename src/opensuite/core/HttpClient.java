@@ -62,6 +62,8 @@ public class HttpClient {
         /** Optional upstream override (e.g. the ZAP engine for live passive scanning);
          *  falls back to a direct connection if it cannot be reached. */
         public UpstreamProxy upstream;
+        /** Told each connection the request goes out on, as it is about to be written: closing it gives the send up. */
+        public java.util.function.Consumer<Socket> onConnection;
     }
 
     public static class Result {
@@ -471,6 +473,7 @@ public class HttpClient {
         to.redirectFilter = from.redirectFilter; to.cookiesInRedirects = from.cookiesInRedirects;
         to.modeAcrossHosts = from.modeAcrossHosts; to.h2Reuse = from.h2Reuse;
         to.h2StripConnection = from.h2StripConnection; to.streamTimeoutMs = from.streamTimeoutMs;
+        to.onConnection = from.onConnection;
     }
 
     /** One request and its response on {@code kept} (an idle connection) or, when null, a new connection. */
@@ -483,6 +486,7 @@ public class HttpClient {
             else sock.setSoTimeout(opt.readTimeoutMs);
             try { r.remoteIp = ((InetSocketAddress) sock.getRemoteSocketAddress()).getAddress().getHostAddress(); }
             catch (Exception ignored) {}
+            if (opt.onConnection != null) opt.onConnection.accept(sock);
 
             OutputStream out = sock.getOutputStream();
             out.write(request.raw());

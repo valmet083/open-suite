@@ -1,5 +1,6 @@
 package opensuite.proxy;
 
+import opensuite.core.Bytes;
 import opensuite.core.HttpMessage;
 import opensuite.core.HttpService;
 import opensuite.core.Settings;
@@ -117,10 +118,12 @@ public final class RenderBrowserTest {
             Expect.equal(RenderBrowser.verdict("http://app.example/w.js", "Other", false, false, 0), RenderBrowser.Verdict.REFUSE, "when requests are allowed");
         });
         Harness.test("a page cannot reach the browser's own control port", () -> {
-            for (String host : new String[] { "127.0.0.1", "localhost", "LOCALHOST", "127.1.2.3", "[::1]", "a.localhost", "0.0.0.0" })
+            // This machine goes by more names and numbers than can be listed, so the port alone decides.
+            for (String host : new String[] { "127.0.0.1", "localhost", "LOCALHOST", "127.1.2.3", "[::1]", "a.localhost", "0.0.0.0",
+                    "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[0:0:0:0:0:0:0:1]", "[::]", "localhost.", "0", "2130706433", "0x7f.0.0.1", "app.example" })
                 Expect.equal(RenderBrowser.verdict("http://" + host + ":9222/json", "Fetch", false, true, 9222), RenderBrowser.Verdict.REFUSE, host);
             Expect.equal(RenderBrowser.verdict("http://127.0.0.1:8080/x", "Fetch", false, true, 9222), RenderBrowser.Verdict.FETCH, "another port of this machine is a target like any other");
-            Expect.equal(RenderBrowser.verdict("http://app.example:9222/x", "Fetch", false, true, 9222), RenderBrowser.Verdict.FETCH, "as is the same port elsewhere");
+            Expect.equal(RenderBrowser.verdict("http://127.0.0.1:9222/x", "Fetch", false, true, 0), RenderBrowser.Verdict.FETCH, "and with the browser on its pipes there is no such port");
         });
         Harness.test("an address is taken apart as written", () -> {
             RenderBrowser.Address a = RenderBrowser.Address.parse("https://user:pw@App.example:8443/a/b?c=d#e");
@@ -209,6 +212,44 @@ public final class RenderBrowserTest {
             Expect.isNull(RenderBrowser.moved(at, answer.apply(200, "/x")), "a response that is not a redirect sends nowhere");
             Expect.isNull(RenderBrowser.moved(at, answer.apply(304, "/x")), "nor one that only says nothing changed");
             Expect.isNull(RenderBrowser.moved(at, answer.apply(302, null)), "nor a redirect that does not say where");
+            Expect.equal(RenderBrowser.moved(at, answer.apply(302, "/r/x y.txt")), "http://app.example:8080/r/x%20y.txt", "a space in it is spelt out");
+            // An address with a | in it is one the usual reading will not take.
+            String odd = "http://app.example/r/a|b.txt?x=1";
+            Expect.equal(RenderBrowser.moved(odd, answer.apply(302, "next.txt")), "http://app.example/r/next.txt", "a relative one from an address with a | in it");
+            Expect.equal(RenderBrowser.moved(odd, answer.apply(302, "../up/./here?q=1")), "http://app.example/up/here?q=1", "with its dots worked out");
+            Expect.equal(RenderBrowser.moved(odd, answer.apply(302, "/x|y")), "http://app.example/x|y", "a path");
+            Expect.equal(RenderBrowser.moved(odd, answer.apply(302, "?n=2")), "http://app.example/r/a|b.txt?n=2", "a query alone");
+            Expect.equal(RenderBrowser.moved(odd, answer.apply(302, "//other.example/z")), "http://other.example/z", "another host, the same way");
+            Expect.equal(RenderBrowser.moved(odd, answer.apply(302, "https://other.example/z|")), "https://other.example/z|", "a whole address");
+        });
+        Harness.test("the browser's messages are told apart however their bytes arrive", () -> {
+            RenderBrowser.Messages m = new RenderBrowser.Messages(16);
+            java.util.function.Consumer<String> arrive = s -> { byte[] b = s.getBytes(StandardCharsets.UTF_8); m.add(b, b.length); };
+            arrive.accept("ab\0cd");
+            Expect.equal(m.next(), "ab", "one whole message");
+            Expect.isNull(m.next(), "the start of the next waits for its end");
+            arrive.accept("e\0\0");
+            Expect.equal(m.next(), "cde", "which may come in another read");
+            Expect.equal(m.next(), "", "a message of nothing");
+            Expect.isNull(m.next(), "and no more");
+            arrive.accept("0123456789abcdefghij");
+            Expect.isNull(m.next(), "a message longer than is taken");
+            arrive.accept("klm");
+            Expect.isNull(m.next(), "is not held, however much of it comes");
+            arrive.accept("n\0ok\0");
+            Expect.equal(m.next(), "ok", "and the one after it is read");
+        });
+        Harness.test("a response that unpacks to more than a page is handed is not handed over", () -> {
+            HttpMessage fits = new HttpMessage(Bytes.concat("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Encoding: gzip\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1), gzip("body{}".getBytes(StandardCharsets.ISO_8859_1), 1)));
+            String json = RenderBrowser.answer("1", fits, false);
+            Expect.isTrue(json.contains("\"body\":\"" + java.util.Base64.getEncoder().encodeToString("body{}".getBytes(StandardCharsets.ISO_8859_1)) + "\""), "one that fits is handed over unpacked");
+            Expect.isFalse(json.contains("Content-Encoding"), "and no longer said to be packed");
+            byte[] zeros = new byte[1 << 20];
+            HttpMessage bomb = new HttpMessage(Bytes.concat("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1), gzip(zeros, (RenderBrowser.maxFetched() >> 20) + 1)));
+            Expect.isTrue(bomb.length() < (1 << 20), "small as it arrives: " + bomb.length() + " bytes");
+            boolean refused = false;
+            try { RenderBrowser.answer("1", bomb, false); } catch (RenderBrowser.TooLarge e) { refused = true; }
+            Expect.isTrue(refused, "one that unpacks past the limit is refused, not unpacked");
         });
         Harness.test("the browser is started with no way out but through the suite", () -> {
             List<String> cmd = RenderBrowser.command("/opt/browser", java.nio.file.Path.of("/tmp/p"), 4321, null, null);
@@ -220,10 +261,20 @@ public final class RenderBrowserTest {
             Expect.isTrue(cmd.contains("--proxy-server=http://127.0.0.1:4321"), "its proxy is a port of this process");
             Expect.isTrue(cmd.contains("--proxy-bypass-list=<-loopback>"), "for this machine's addresses too");
             Expect.isTrue(cmd.contains("--host-resolver-rules=MAP * ~NOTFOUND"), "and it resolves no name");
+            Expect.isTrue(cmd.contains("--webrtc-ip-handling-policy=disable_non_proxied_udp"), "and a page's WebRTC has no address to send from");
             Expect.isTrue(cmd.contains("--headless=new"), "no window");
             Expect.isFalse(cmd.contains("--no-sandbox"), "in its sandbox unless the setting says otherwise");
             for (String a : cmd) Expect.isFalse(a.startsWith("--remote-debugging-port"), "no control port unless the pipes cannot be had");
         });
+    }
+
+    /** A body packed with gzip: {@code piece}, {@code times} over. */
+    private static byte[] gzip(byte[] piece, int times) {
+        ByteArrayOutputStream packed = new ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream g = new java.util.zip.GZIPOutputStream(packed)) {
+            for (int i = 0; i < times; i++) g.write(piece);
+        } catch (IOException e) { throw new AssertionError(e); }
+        return packed.toByteArray();
     }
 
     // ---- pages drawn for real ----
@@ -235,6 +286,11 @@ public final class RenderBrowserTest {
         final Map<String, String[]> pages = new LinkedHashMap<>();
         /** Each request as it was sent, by its path. */
         final Map<String, String> heads = new java.util.concurrent.ConcurrentHashMap<>();
+        /** Answers sent byte for byte as they are here, by path. */
+        final Map<String, byte[]> whole = new java.util.concurrent.ConcurrentHashMap<>();
+        /** Paths that are never answered, and how many requests for them the other end gave up. */
+        final java.util.Set<String> held = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        final java.util.concurrent.atomic.AtomicInteger letGo = new java.util.concurrent.atomic.AtomicInteger();
 
         Recorder() throws IOException {
             socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
@@ -267,6 +323,13 @@ public final class RenderBrowserTest {
                 if (parts.length < 2) return;
                 seen.add(parts[1]);
                 heads.put(parts[1], head.toString(StandardCharsets.ISO_8859_1));
+                if (held.contains(parts[1])) {
+                    try { while (in.read() >= 0) { } } catch (IOException gone) { }
+                    letGo.incrementAndGet();
+                    return;
+                }
+                byte[] ready = whole.get(parts[1]);
+                if (ready != null) { OutputStream to = s.getOutputStream(); to.write(ready); to.flush(); return; }
                 String[] page = pages.get(parts[1]);
                 byte[] body = page == null ? new byte[0] : page[1].getBytes(StandardCharsets.UTF_8);
                 String headers = page == null ? "HTTP/1.1 404 Not Found\r\n"
@@ -618,6 +681,120 @@ public final class RenderBrowserTest {
                 RenderBrowser.idleMs = 120_000;
                 RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,128,0)'>"), 400, 1, false), settings);
                 Expect.equal(colour(shot, 10, 10), GREEN, "and started again when next needed");
+            });
+
+            Harness.test("one request of a page becomes ten at most, and one too large is not asked for twice", () -> {
+                RenderBrowser.forget();
+                server.seen.clear();
+                for (int i = 0; i < 14; i++) server.page("/hop" + i, "302", "/hop" + (i + 1));
+                Expect.isNull(RenderBrowser.fetched(server.at("/hop0"), null, null, 0), "an address that only ever sends on comes to nothing");
+                Expect.equal(server.seen.size(), RenderBrowser.MAX_HOPS, "after ten requests: " + server.seen);
+                // Past the suite's own limit for a body, which stands in here for one past what a page is handed.
+                server.page("/large", "text/plain", "x".repeat(200_000));
+                server.seen.clear();
+                opensuite.core.HttpClient.bodyLimitBytes = 1 << 16;
+                try {
+                    Expect.isNull(RenderBrowser.fetched(server.at("/large"), null, null, 0), "a response too large comes to nothing");
+                } finally {
+                    opensuite.core.HttpClient.bodyLimitBytes = 0;
+                }
+                Expect.isTrue(RenderBrowser.tooLarge(RenderBrowser.kept(server.at("/large"))), "and that is what is kept of it");
+                String asks = "<body style='margin:0;background:rgb(0,0,255)'><script>fetch('/large').then(function(){document.body.style.background='rgb(0,128,0)'},"
+                        + "function(){document.body.style.background='rgb(255,0,0)'})</script>";
+                RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html(asks), 400, 1, true), settings);
+                Expect.equal(colour(shot, 20, 20), RED, "a page that names it is told it failed");
+                Expect.equal(server.seen.toString(), "[/large]", "and it is not asked for again");
+                // Small as it arrives, and more than a page is handed once unpacked.
+                server.whole.put("/packed", Bytes.concat(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.ISO_8859_1), gzip(new byte[1 << 20], (RenderBrowser.maxFetched() >> 20) + 1)));
+                server.seen.clear();
+                for (int i = 0; i < 2; i++) {
+                    RenderBrowser.Shot packed = render(new RenderBrowser.Page(url, html(asks.replace("/large", "/packed")), 400, 1, true), settings);
+                    Expect.equal(colour(packed, 20, 20), RED, "one that unpacks to too much fails the same way");
+                }
+                Expect.equal(server.seen.toString(), "[/packed]", "and is asked for once");
+                RenderBrowser.forget();
+            });
+
+            Harness.test("a page that is let go takes its requests with it, and the next page does not wait behind them", () -> {
+                RenderBrowser.forget();
+                server.seen.clear();
+                server.letGo.set(0);
+                StringBuilder slow = new StringBuilder("<body style='margin:0;background:rgb(0,128,0)'>");
+                for (int i = 0; i < 8; i++) { server.held.add("/held" + i); slow.append("<img src='/held").append(i).append("'>"); }
+                RenderBrowser.loadMs = 1_500;
+                RenderBrowser.settleMs = 300;
+                try {
+                    RenderBrowser.Shot first = render(new RenderBrowser.Page(url, html(slow.toString()), 400, 1, true), settings);
+                    Expect.equal(colour(first, 300, 300), GREEN, "a page whose images never come is drawn as far as it got");
+                    long began = System.currentTimeMillis();
+                    RenderBrowser.Shot next = render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,0,255)'>"), 400, 1, false), settings);
+                    long took = System.currentTimeMillis() - began;
+                    Expect.equal(colour(next, 20, 20), BLUE, "the next page is drawn");
+                    Expect.isTrue(took < 5_000, "without waiting for what the last one asked for: " + took + " ms");
+                    int asked = server.seen.size();
+                    Expect.isTrue(asked > 0 && asked <= 8, "the requests that were out: " + server.seen);
+                    for (long until = System.currentTimeMillis() + 5_000; server.letGo.get() < asked && System.currentTimeMillis() < until; ) pause(100);
+                    Expect.equal(server.letGo.get(), asked, "each is given up when the page is let go");
+                    pause(300);
+                    Expect.equal(server.seen.size(), asked, "and none that was still waiting its turn is sent after");
+                } finally {
+                    RenderBrowser.loadMs = 10_000;
+                    RenderBrowser.settleMs = 3_000;
+                    server.held.clear();
+                }
+            });
+
+            Harness.test("one page going wrong leaves the browser, and another's page, as they were", () -> {
+                java.util.concurrent.atomic.AtomicInteger pictures = new java.util.concurrent.atomic.AtomicInteger(), lost = new java.util.concurrent.atomic.AtomicInteger();
+                String changing = "<body style='margin:0'><script>var n=0;setInterval(function(){document.body.style.background=(n++%2)?'#fff':'rgb(0,128,0)'},200)</script>";
+                RenderBrowser.Page looked = new RenderBrowser.Page(url, html(changing), 400, 1, false).watch(shot -> pictures.incrementAndGet()).whenLost(own -> { if (!own) lost.incrementAndGet(); });
+                render(looked, settings);
+                RenderBrowser.Unavailable why = null;
+                try { RenderBrowser.render(new RenderBrowser.Page("no address at all", html("<p>x"), 400, 1, false), settings); }
+                catch (RenderBrowser.Unavailable e) { why = e; }
+                Expect.isTrue(why != null && why.page, "a page the browser will not open is the one that fails");
+                Expect.isTrue(RenderBrowser.open(), "the browser is not closed for it");
+                int before = pictures.get();
+                pause(1_500);
+                Expect.isTrue(pictures.get() > before, "and the page another view is looking at is still drawn as it changes: " + before + " then " + pictures.get());
+                Expect.equal(lost.get(), 0, "having lost nothing");
+                RenderBrowser.shutdown();
+                for (long until = System.currentTimeMillis() + 3_000; lost.get() == 0 && System.currentTimeMillis() < until; ) pause(50);
+                pause(200);
+                Expect.equal(lost.get(), 1, "when the browser does go, the view is told, once");
+                looked.cancel();
+            });
+
+            Harness.test("a page's WebRTC sends nothing from this machine", () -> {
+                try (java.net.DatagramSocket heard = new java.net.DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+                    java.util.concurrent.atomic.AtomicInteger packets = new java.util.concurrent.atomic.AtomicInteger();
+                    Thread listener = new Thread(() -> {
+                        byte[] b = new byte[2048];
+                        for (;;) {
+                            try { heard.receive(new java.net.DatagramPacket(b, b.length)); packets.incrementAndGet(); }
+                            catch (IOException closed) { return; }
+                        }
+                    }, "render-test-udp");
+                    listener.setDaemon(true);
+                    listener.start();
+                    // The page asks a server at an address, not a name, to tell it its own address: a question sent straight from the browser if it is sent at all.
+                    String rtc = "<body style='margin:0;background:rgb(0,0,255)'><script>"
+                            + "var pc=new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:" + heard.getLocalPort() + "'}]});pc.createDataChannel('x');"
+                            + "pc.createOffer().then(function(o){return pc.setLocalDescription(o)}).then(function(){document.body.style.background='rgb(0,128,0)'});</script>";
+                    for (boolean fetch : new boolean[] { false, true }) {
+                        List<RenderBrowser.Shot> later = Collections.synchronizedList(new ArrayList<>());
+                        RenderBrowser.Page calling = new RenderBrowser.Page(url, html(rtc), 400, 1, fetch).watch(later::add);
+                        boolean green = colour(render(calling, settings), 20, 20).equals(GREEN);
+                        pause(2_500);
+                        calling.cancel();
+                        synchronized (later) { for (RenderBrowser.Shot shot : later) green |= colour(shot, 20, 20).equals(GREEN); }
+                        Expect.isTrue(green, "the page set its connection up, with requests " + (fetch ? "on" : "off"));
+                        Expect.equal(packets.get(), 0, "and no packet left for the address it named, with requests " + (fetch ? "on" : "off"));
+                    }
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
             });
 
             Harness.test("over the browser's socket, as on Windows, a page cannot reach the socket", () -> {
