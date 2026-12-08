@@ -62,7 +62,8 @@ public class HttpClient {
         /** Optional upstream override (e.g. the ZAP engine for live passive scanning);
          *  falls back to a direct connection if it cannot be reached. */
         public UpstreamProxy upstream;
-        /** Told each connection the request goes out on, as it is about to be written: closing it gives the send up. */
+        /** Told each connection the request goes out on, as it is about to be opened and again as the request
+         *  is about to be written: closing it gives the send up. */
         public java.util.function.Consumer<Socket> onConnection;
     }
 
@@ -127,18 +128,25 @@ public class HttpClient {
      * the user's traffic.
      */
     private static Socket connect(HttpService svc, int ct, int rt, UpstreamProxy override) throws Exception {
+        return connect(svc, ct, rt, override, null);
+    }
+
+    /** @param opening  told each socket before it is connected, so that a connection still being made can be given up; may be null */
+    private static Socket connect(HttpService svc, int ct, int rt, UpstreamProxy override,
+                                  java.util.function.Consumer<Socket> opening) throws Exception {
         if (override != null) {
-            try { return connectVia(svc, ct, rt, override); }
+            try { return connectVia(svc, ct, rt, override, opening); }
             catch (Exception e) {
                 Debug.log("upstream proxy " + override.host + ":" + override.port
                         + " failed (" + e + "); falling back to a direct connection");
-                return connectVia(svc, ct, rt, null); // fail-safe: go direct
+                return connectVia(svc, ct, rt, null, opening); // fail-safe: go direct
             }
         }
-        return connectVia(svc, ct, rt, proxyProvider == null ? null : proxyProvider.proxyFor(svc));
+        return connectVia(svc, ct, rt, proxyProvider == null ? null : proxyProvider.proxyFor(svc), opening);
     }
 
-    private static Socket connectVia(HttpService svc, int connectTimeoutMs, int readTimeoutMs, UpstreamProxy up) throws Exception {
+    private static Socket connectVia(HttpService svc, int connectTimeoutMs, int readTimeoutMs, UpstreamProxy up,
+                                     java.util.function.Consumer<Socket> opening) throws Exception {
         // Settings > Network > Connections: with no upstream proxy for the host, the SOCKS proxy if one is on.
         boolean viaSettings = false;
         if (up == null) {
@@ -148,15 +156,18 @@ public class HttpClient {
         Socket base;
         if (up == null) {
             base = new Socket();
+            if (opening != null) opening.accept(base);
             // Settings > Network > DNS: overrides, and the preferred address family.
             base.connect(new InetSocketAddress(NetworkConfig.resolve(svc.host()), svc.port()), connectTimeoutMs);
         } else if (up.type == UpstreamProxy.Type.SOCKS) {
             base = new Socket(new java.net.Proxy(java.net.Proxy.Type.SOCKS, new InetSocketAddress(up.host, up.port)));
+            if (opening != null) opening.accept(base);
             boolean remoteDns = !viaSettings || NetworkConfig.socksResolves();
             base.connect(remoteDns ? InetSocketAddress.createUnresolved(svc.host(), svc.port())
                     : new InetSocketAddress(NetworkConfig.resolve(svc.host()), svc.port()), connectTimeoutMs);
         } else {
             base = new Socket();
+            if (opening != null) opening.accept(base);
             base.connect(new InetSocketAddress(up.host, up.port), connectTimeoutMs);
             httpConnectTunnel(base, svc, up);
         }
@@ -482,7 +493,7 @@ public class HttpClient {
         Socket sock = kept;
         boolean keep = false;
         try {
-            if (sock == null) sock = connect(svc, opt.connectTimeoutMs, opt.readTimeoutMs, opt.upstream);
+            if (sock == null) sock = connect(svc, opt.connectTimeoutMs, opt.readTimeoutMs, opt.upstream, opt.onConnection);
             else sock.setSoTimeout(opt.readTimeoutMs);
             try { r.remoteIp = ((InetSocketAddress) sock.getRemoteSocketAddress()).getAddress().getHostAddress(); }
             catch (Exception ignored) {}

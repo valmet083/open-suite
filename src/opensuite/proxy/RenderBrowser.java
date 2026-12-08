@@ -191,7 +191,16 @@ public final class RenderBrowser {
      * the network refused.
      */
     static int maxFetched() {
-        return (int) Math.min(75L << 20, Math.max(4L << 20, Runtime.getRuntime().maxMemory() / 16));
+        return maxFetched(Runtime.getRuntime().maxMemory());
+    }
+
+    static int maxFetched(long memory) {
+        return (int) Math.min(75L << 20, Math.max(4L << 20, memory / 16));
+    }
+
+    /** Thrown for a response whose body is packed in a way that cannot be undone here. */
+    static final class Packed extends RuntimeException {
+        Packed() { super("the response's Content-Encoding cannot be undone", null, false, false); }
     }
 
     /** Thrown for a response that is larger than a page is handed. */
@@ -201,39 +210,165 @@ public final class RenderBrowser {
 
     // ---- what has been fetched before ----
 
-    /** The most that is kept of what pages had fetched, and the most of it one response may be. */
+    /**
+     * What may be held in memory of what pages had fetched. With a store on disk that is the list of
+     * addresses alone and the responses are in the file, as many as were fetched; without one the
+     * responses count too, and the least lately used go.
+     */
+    static final long KEEP_LISTED = 16L << 20;
     static final long KEEP_BYTES = 64L << 20;
-    static final int KEEP_ONE = 8 << 20;
+    /** An address longer than this is known by its digest. */
+    static final int KEEP_ADDRESS = 2048;
+    /** What one address costs to list, besides its own length. */
+    private static final int LISTING = 160;
+    /** Nothing more is written to the disk when less than this would be left free on it. */
+    private static final long DISK_SPARE = 1L << 30;
+
+    /** What is kept for one address: the response itself, or where it is in the file. */
+    static final class Kept {
+        private final HttpMessage held;
+        private final opensuite.core.ProjectStore in;
+        private final long at;
+        private final int length;
+        private final long cost;
+
+        private Kept(String key, HttpMessage held, opensuite.core.ProjectStore in, long at, int length) {
+            this.held = held;
+            this.in = in;
+            this.at = at;
+            this.length = length;
+            this.cost = LISTING + 2L * key.length() + (held == null || held == TOO_LARGE ? 0 : held.length());
+        }
+
+        /** Whether all that is kept is that the response was too large to hand to a page. */
+        boolean tooLarge() { return held == TOO_LARGE; }
+
+        /** The response, read back if it is in the file; null if it can no longer be read. */
+        HttpMessage response() {
+            if (held != null) return held;
+            try { return new HttpMessage(in.readBody(at, length)); }
+            catch (IOException | RuntimeException e) { return null; }
+        }
+    }
+
     /** What was fetched for a page, by address, least lately used first. */
-    private static final java.util.LinkedHashMap<String, HttpMessage> KEPT = new java.util.LinkedHashMap<>(64, 0.75f, true);
-    private static long keptBytes;
+    private static final java.util.LinkedHashMap<String, Kept> KEPT = new java.util.LinkedHashMap<>(64, 0.75f, true);
+    private static long keptCost;
+    /** Raised each time everything is forgotten: what was being fetched before that is not kept after it. */
+    private static int era;
+    private static java.nio.file.Path keepIn;
+    private static opensuite.core.ProjectStore disk;
     /** Kept in place of a response that was too large, so that it is not asked for again. */
     private static final HttpMessage TOO_LARGE = new HttpMessage("HTTP/1.1 502 Too Large\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
 
     /** Whether what is kept for an address is only that its response was too large to hand to a page. */
     static boolean tooLarge(HttpMessage kept) { return kept == TOO_LARGE; }
 
+    /**
+     * Keep what pages fetch in a file of its own under {@code dir}, as recorded traffic is kept,
+     * rather than in memory. The file is new each time everything is forgotten and gone on exit.
+     */
+    public static void keepOnDisk(java.nio.file.Path dir) {
+        synchronized (KEPT) {
+            keepIn = dir;
+            forget();
+        }
+    }
+
+    /** The file what is fetched goes to, opened when first written to; null when there is none to be had. */
+    private static opensuite.core.ProjectStore disk() {
+        if (disk != null || keepIn == null) return disk;
+        try {
+            java.nio.file.Files.createDirectories(keepIn);
+            java.nio.file.Path f = java.nio.file.Files.createTempFile(keepIn, "render-", ".store");
+            f.toFile().deleteOnExit();
+            disk = new opensuite.core.ProjectStore(f, 1);
+        } catch (IOException | RuntimeException e) {
+            Debug.log("render: no file to keep what pages fetch in, so it is kept in memory: " + e);
+            keepIn = null;
+        }
+        return disk;
+    }
+
+    private static void closeDisk() {
+        opensuite.core.ProjectStore was = disk;
+        disk = null;
+        if (was == null) return;
+        try { was.close(); } catch (IOException ignored) { }
+        try { java.nio.file.Files.deleteIfExists(was.path()); } catch (IOException ignored) { }
+    }
+
+    private static String listedAs(String url) {
+        if (url.length() <= KEEP_ADDRESS) return url;
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(url.getBytes(StandardCharsets.UTF_8));
+            return "#" + url.length() + ":" + java.util.HexFormat.of().formatHex(d);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return null;
+        }
+    }
+
+    /** The count that says which forgetting a fetch began after. */
+    static int era() {
+        synchronized (KEPT) { return era; }
+    }
+
     /** Keep what an address answered, for the next page that names it. */
     static void keep(String url, HttpMessage response) {
-        if (url == null || response == null || response.length() > KEEP_ONE) return;
+        keep(url, response, era());
+    }
+
+    /** As {@link #keep(String, HttpMessage)}, unless everything was forgotten since {@code began}. */
+    static void keep(String url, HttpMessage response, int began) {
+        if (url == null || response == null) return;
+        String key = listedAs(url);
+        if (key == null) return;
         synchronized (KEPT) {
-            HttpMessage was = KEPT.put(url, response);
-            keptBytes += response.length() - (was == null ? 0 : was.length());
-            for (java.util.Iterator<HttpMessage> it = KEPT.values().iterator(); keptBytes > KEEP_BYTES && it.hasNext(); ) {
-                keptBytes -= it.next().length();
+            if (began != era) return;
+            Kept k = null;
+            opensuite.core.ProjectStore to = response == TOO_LARGE ? null : disk();
+            if (to != null) {
+                try {
+                    if (to.path().toFile().getUsableSpace() - response.length() < DISK_SPARE) return;
+                    k = new Kept(key, null, to, to.append(opensuite.core.ProjectStore.BODY, response.raw()), response.length());
+                } catch (IOException | RuntimeException e) {
+                    Debug.log("render: could not write what a page fetched: " + e);
+                    return;
+                }
+            } else {
+                k = new Kept(key, response, null, 0, response.length());
+                if (k.cost > KEEP_BYTES) return;
+            }
+            Kept was = KEPT.put(key, k);
+            keptCost += k.cost - (was == null ? 0 : was.cost);
+            long most = keepIn != null ? KEEP_LISTED : KEEP_BYTES;
+            for (java.util.Iterator<Kept> it = KEPT.values().iterator(); keptCost > most && it.hasNext(); ) {
+                keptCost -= it.next().cost;
                 it.remove();
             }
         }
     }
 
+    /** What is kept for an address, without reading it back; null if nothing is. */
+    static Kept listed(String url) {
+        String key = url == null ? null : listedAs(url);
+        synchronized (KEPT) { return key == null ? null : KEPT.get(key); }
+    }
+
     /** What an address answered when it was last fetched for a page, or null. */
     static HttpMessage kept(String url) {
-        synchronized (KEPT) { return url == null ? null : KEPT.get(url); }
+        Kept k = listed(url);
+        return k == null ? null : k.response();
     }
 
     /** Forget everything that was fetched for pages. */
     public static void forget() {
-        synchronized (KEPT) { KEPT.clear(); keptBytes = 0; }
+        synchronized (KEPT) {
+            era++;
+            KEPT.clear();
+            keptCost = 0;
+            closeDisk();
+        }
     }
 
     // ---- what a request of the page's is answered with ----
@@ -268,6 +403,9 @@ public final class RenderBrowser {
         if (!fetch) return Verdict.REFUSE;
         Address a = Address.parse(url);
         if (a == null) return Verdict.REFUSE;   // file:, jar:, ftp:, anything but http and https
+        // A response from nowhere stands at a name that is no one's: what it names beside itself is not looked up.
+        String named = a.host.toLowerCase(Locale.ROOT);
+        if (named.equals("invalid") || named.endsWith(".invalid")) return Verdict.REFUSE;
         // By the port alone: this machine has more names and numbers than can be listed.
         if (ownPort > 0 && a.port == ownPort) { refusedOwnPort.incrementAndGet(); return Verdict.REFUSE; }
         return Verdict.FETCH;
@@ -344,10 +482,6 @@ public final class RenderBrowser {
             return new HttpService(h, port, secure);
         }
 
-        boolean loopback() {
-            String h = host.toLowerCase(Locale.ROOT);
-            return h.equals("localhost") || h.endsWith(".localhost") || h.startsWith("127.") || h.equals("[::1]") || h.equals("0.0.0.0");
-        }
 
         String hostHeader() { return port == (secure ? 443 : 80) ? host : host + ":" + port; }
     }
@@ -387,7 +521,7 @@ public final class RenderBrowser {
      * shown.
      */
     static String answer(String requestId, HttpMessage response, boolean page) {
-        return answerOf(requestId, unpacked(response), page);
+        return new String(answerOf(requestId, unpacked(response), page), StandardCharsets.UTF_8);
     }
 
     /**
@@ -399,26 +533,29 @@ public final class RenderBrowser {
     static HttpMessage unpacked(HttpMessage response) {
         int most = maxFetched();
         if (response.body().length > most) throw new TooLarge();
-        HttpMessage m = response.copy();
-        String how = m.header("Content-Encoding");
-        if (how == null || m.body().length == 0) return m;
+        String how = response.header("Content-Encoding");
+        if (how == null || response.body().length == 0) return response;
+        byte[] plain;
         try {
-            byte[] plain = HttpClient.decodeBody(how, m.body(), most);
-            if (plain == null) return m;
-            m.removeHeader("Content-Encoding");
-            m.setBody(plain);
+            plain = HttpClient.decodeBody(how, response.body(), most);
         } catch (HttpClient.BodyTooLarge e) {
             throw new TooLarge();
         } catch (IOException | LinkageError e) {
             Debug.log("render view: a body did not unpack: " + e);
+            throw new Packed();
         }
+        // The browser takes a body as it is to be read: one packed in a way that is not undone here would be drawn as its bytes.
+        if (plain == null) throw new Packed();
+        HttpMessage m = response.copy();
+        m.removeHeader("Content-Encoding");
+        m.setBody(plain);
         return m;
     }
 
-    private static String answerOf(String requestId, HttpMessage m, boolean page) {
+    private static byte[] answerOf(String requestId, HttpMessage m, boolean page) {
         int status = m.statusCode();
         if (page || status < 100 || status > 599) status = 200;
-        StringBuilder b = new StringBuilder((int) Math.min(Integer.MAX_VALUE - 16, m.length() * 4L / 3 + 512));
+        StringBuilder b = new StringBuilder(512);
         b.append("{\"requestId\":\"").append(Cdp.jsonEscape(requestId)).append("\",\"responseCode\":").append(status)
          .append(",\"responseHeaders\":[");
         boolean any = false;
@@ -432,8 +569,25 @@ public final class RenderBrowser {
             any = true;
             b.append("{\"name\":\"").append(Cdp.jsonEscape(name)).append("\",\"value\":\"").append(Cdp.jsonEscape(value)).append("\"}");
         }
-        b.append("],\"body\":\"").append(Base64.getEncoder().encodeToString(m.body())).append("\"}");
-        return b.toString();
+        b.append("],\"body\":\"");
+        // The body is written once, into the message itself.
+        byte[] head = b.toString().getBytes(StandardCharsets.UTF_8), body = m.body();
+        long size = head.length + 4L * ((body.length + 2) / 3) + 2;
+        if (size > Integer.MAX_VALUE - 16) throw new TooLarge();
+        byte[] out = new byte[(int) size];
+        System.arraycopy(head, 0, out, 0, head.length);
+        int[] at = { head.length };
+        try (OutputStream into = Base64.getEncoder().wrap(new OutputStream() {
+            @Override public void write(int one) { out[at[0]++] = (byte) one; }
+            @Override public void write(byte[] from, int off, int len) { System.arraycopy(from, off, out, at[0], len); at[0] += len; }
+        })) {
+            into.write(body);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        out[at[0]++] = '"';
+        out[at[0]++] = '}';
+        return out;
     }
 
     private static boolean token(String name) {
@@ -551,6 +705,7 @@ public final class RenderBrowser {
     /** @param onConnection  told each connection a request goes out on, so that it can be closed when the page is let go; may be null */
     static HttpMessage fetched(String url, String userAgent, Map<String, String> hints, int ownPort, Consumer<Socket> onConnection) {
         String at = url;
+        int began = era();
         for (int hop = 0; hop < MAX_HOPS; hop++) {
             if (hop > 0 && verdict(at, "Other", false, true, ownPort) != Verdict.FETCH) return null;
             Address a = Address.parse(at);
@@ -567,7 +722,7 @@ public final class RenderBrowser {
                 // Cut short by the suite's own limit for a body, or past what a page is handed.
                 boolean large = got.response.body().length > maxFetched() || (got.note != null && !got.note.isEmpty());
                 // What an address answered first is what it is kept as.
-                if (hop == 0 || kept(at) == null) keep(at, large ? TOO_LARGE : got.response);
+                if (hop == 0 || listed(at) == null) keep(at, large ? TOO_LARGE : got.response, began);
                 return large ? null : got.response;
             }
             at = next;
@@ -579,7 +734,8 @@ public final class RenderBrowser {
 
     /** The messages to and from the browser, one whole message at a time. */
     private interface Wire {
-        void send(String json) throws IOException;
+        /** One message, in the parts given, written whole before the next. */
+        void send(byte[]... parts) throws IOException;
         /** The next message; null once the browser has closed. */
         String next() throws IOException;
         void close();
@@ -607,6 +763,8 @@ public final class RenderBrowser {
         final Map<String, Job> jobs = new ConcurrentHashMap<>(), contexts = new ConcurrentHashMap<>();
         /** Set once the browser no longer answers: by its closing, or by this side closing it. */
         volatile boolean closed;
+        /** When what is being written to the browser now began to be; 0 while nothing is. */
+        volatile long writing;
         /** Set once its process, port and profile have been cleared away, which is done once. */
         final AtomicBoolean cleared = new AtomicBoolean();
         /** The settings the browser was started under: a change to them starts another. */
@@ -629,25 +787,33 @@ public final class RenderBrowser {
         volatile long frameAt;
         /** The connections its requests are out on now: closed when the page is let go. */
         final java.util.Set<Socket> connections = ConcurrentHashMap.newKeySet();
-        Job(Page page) { this.page = page; }
+        /** Fetches what the page asks for, so many at a time; one page's slow answers hold up no other page. */
+        final java.util.concurrent.ThreadPoolExecutor fetchers = new java.util.concurrent.ThreadPoolExecutor(
+                FETCH_AT_ONCE, FETCH_AT_ONCE, 10, TimeUnit.SECONDS, new LinkedBlockingQueue<>(FETCH_WAITING), task -> {
+                    Thread t = new Thread(task, "opensuite-render-fetch");
+                    t.setDaemon(true);
+                    return t;
+                });
+        Job(Page page) { this.page = page; fetchers.allowCoreThreadTimeOut(true); }
     }
+
+    /** A page's requests that are out at once, and those that may wait their turn: one more is failed, not queued. */
+    static final int FETCH_AT_ONCE = 6, FETCH_WAITING = 512;
 
     private static volatile Running running;
     private static volatile long lastUsed;
     private static final Object LOCK = new Object();
-    private static final ExecutorService FETCHERS = Executors.newFixedThreadPool(6, r -> {
-        Thread t = new Thread(r, "opensuite-render-fetch");
-        t.setDaemon(true);
-        return t;
-    });
     /** Hands a page its own response and what was kept, so that neither waits behind something being fetched. */
     private static final ExecutorService ANSWERS = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "opensuite-render-answer");
         t.setDaemon(true);
         return t;
     });
-    /** Megabytes of response that may be on their way to the browser at once: room for the largest, and some small ones beside it. */
-    private static final int HAND_MB = (maxFetched() >> 20) + 21;
+    /**
+     * Megabytes that responses on their way to the browser may take at once. A response is three times
+     * its size while it is written out; there is room for the largest, and some small ones beside it.
+     */
+    private static final int HAND_MB = 3 * ((maxFetched() >> 20) + 1) + 21;
     private static final java.util.concurrent.Semaphore HANDING = new java.util.concurrent.Semaphore(HAND_MB, true);
     /** Every browser that was started and is not yet cleared away, the one being started included. */
     private static final java.util.Set<Running> STARTED = ConcurrentHashMap.newKeySet();
@@ -666,7 +832,14 @@ public final class RenderBrowser {
     });
     static {
         IDLE.scheduleWithFixedDelay(RenderBrowser::closeIfIdle, 15, 15, TimeUnit.SECONDS);
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> { exiting = true; shutdown(); }, "opensuite-render-exit"));
+        IDLE.scheduleWithFixedDelay(RenderBrowser::closeIfDeaf, 10, 10, TimeUnit.SECONDS);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            exiting = true;
+            shutdown();
+            // A browser that was still coming up is cleared away by the thread that started it: waited for, briefly.
+            for (int i = 0; i < 60 && !STARTED.isEmpty(); i++) try { Thread.sleep(50); } catch (InterruptedException e) { break; }
+            forget();
+        }, "opensuite-render-exit"));
     }
 
     /**
@@ -716,6 +889,18 @@ public final class RenderBrowser {
         synchronized (LOCK) {
             // A page a view is still looking at keeps the browser open.
             if (running != null && running.contexts.isEmpty() && System.currentTimeMillis() - lastUsed >= idleMs) { close(running); running = null; }
+        }
+    }
+
+    /** How long the browser may leave something written to it unread before it is taken to have stopped. */
+    static volatile long deafMs = 30_000;
+
+    /** A browser that has stopped reading holds whoever writes to it: it is closed, which lets them go. */
+    static void closeIfDeaf() {
+        long now = System.currentTimeMillis();
+        for (Running r : STARTED) {
+            long since = r.writing;
+            if (since != 0 && now - since >= deafMs) { Debug.log("render browser stopped reading"); close(r); }
         }
     }
 
@@ -834,10 +1019,20 @@ public final class RenderBrowser {
             r.said = File.createTempFile("opensuite-render", ".log");
             r.said.deleteOnExit();
             List<String> cmd = command(binary, r.profile, r.sink.getLocalPort(), settings, userAgent);
-            if (!viaSocket && new File("/bin/sh").canExecute()) startOnPipes(r, cmd);
-            if (r.wire == null) startOnSocket(r, cmd);
+            if (!viaSocket && !Os.WINDOWS) {
+                // Where there are pipes the browser is given no port: any program on the machine could connect to one.
+                if (new File("/bin/sh").canExecute()) startOnPipes(r, cmd);
+                if (r.wire == null) throw new IOException("no pipes to control the browser over");
+            } else {
+                startOnSocket(r, cmd);
+            }
             // The suite began to exit while the browser was coming up: it is not left running.
-            if (r.cleared.get()) { r.process.destroyForcibly(); deleteTree(r.profile.toFile()); throw new IOException("the suite is closing"); }
+            if (r.cleared.get()) {
+                r.process.destroyForcibly();
+                try { r.process.waitFor(2, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
+                cleared(r);
+                throw new IOException("the suite is closing");
+            }
             Thread reader = new Thread(() -> read(r), "opensuite-render");
             reader.setDaemon(true);
             reader.start();
@@ -896,7 +1091,9 @@ public final class RenderBrowser {
         List<String> off = new ArrayList<>(BrowserFlags.navigationFeatures());
         // A renderer kept ready for the next page would stand idle between one response and the next.
         off.addAll(List.of("SpareRendererForSitePerProcess", "MediaRouter", "DialMediaRouteProvider", "OptimizationHints",
-                "AutofillServerCommunication", "CertificateTransparencyComponentUpdater"));
+                "AutofillServerCommunication", "CertificateTransparencyComponentUpdater",
+                // With this a page's WebRTC has the browser join the local network's name service to hide its address.
+                "WebRtcHideLocalIpsWithMdns"));
         cmd.add("--disable-features=" + String.join(",", off));
         if (settings != null) {
             if (settings.getBool(BrowserFlags.NO_SANDBOX, false)) cmd.add("--no-sandbox");
@@ -917,7 +1114,12 @@ public final class RenderBrowser {
     }
 
     /** The longest message taken from the browser. A longer one (a page can have it send its request's whole body) is let by unread. */
-    static final int MAX_MESSAGE = 128 << 20;
+    static final int MAX_MESSAGE = maxMessage(Runtime.getRuntime().maxMemory());
+
+    /** A message is held several times over as it is read: no more than a thirty-second of the memory there is, a picture's worth at least. */
+    static int maxMessage(long memory) {
+        return (int) Math.min(128L << 20, Math.max(32L << 20, memory / 32));
+    }
 
     /**
      * The browser's messages out of the bytes of its pipe: each ends with a
@@ -949,11 +1151,14 @@ public final class RenderBrowser {
         String next() {
             for (; looked < length; looked++) {
                 if (held[looked] != 0) continue;
-                String whole = new String(held, 0, looked, StandardCharsets.UTF_8);
+                // One that ended just past the limit is let by like any other that is too long.
+                String whole = looked > most ? null : new String(held, 0, looked, StandardCharsets.UTF_8);
                 System.arraycopy(held, looked + 1, held, 0, length - looked - 1);
                 length -= looked + 1;
-                looked = 0;
+                looked = -1;
                 if (held.length > (1 << 20) && length < (1 << 16)) held = java.util.Arrays.copyOf(held, 1 << 16);
+                if (whole == null) continue;
+                looked = 0;
                 return whole;
             }
             if (length > most) {
@@ -964,6 +1169,15 @@ public final class RenderBrowser {
             }
             return null;
         }
+    }
+
+    /**
+     * What the browser keeps of a crash is of a page that was being tested. Left alone it goes under the user's
+     * own folder for the browser, whatever profile was named, so it is sent to the profile, and deleted with it.
+     */
+    static ProcessBuilder surrounded(ProcessBuilder pb, Path profile) {
+        pb.environment().put("BREAKPAD_DUMP_LOCATION", profile.resolve("crashes").toString());
+        return pb;
     }
 
     private static void startOnPipes(Running r, List<String> cmd) throws IOException, InterruptedException {
@@ -978,17 +1192,22 @@ public final class RenderBrowser {
                     .redirectError(r.said);
             pb.environment().put("OPENSUITE_PIPE_IN", in.getPath());
             pb.environment().put("OPENSUITE_PIPE_OUT", out.getPath());
-            r.process = pb.start();
+            r.process = surrounded(pb, r.profile).start();
             // The shell opens the pipes in this order, each open waiting for its other end.
             OutputStream to = new FileOutputStream(in);
             InputStream from = new FileInputStream(out);
             r.wire = new Wire() {
                 private final Messages messages = new Messages(MAX_MESSAGE);
                 private final byte[] chunk = new byte[65536];
-                @Override public synchronized void send(String json) throws IOException {
-                    to.write(json.getBytes(StandardCharsets.UTF_8));
-                    to.write(0);
-                    to.flush();
+                @Override public synchronized void send(byte[]... parts) throws IOException {
+                    r.writing = System.currentTimeMillis();
+                    try {
+                        for (byte[] part : parts) to.write(part);
+                        to.write(0);
+                        to.flush();
+                    } finally {
+                        r.writing = 0;
+                    }
                 }
                 @Override public String next() throws IOException {
                     for (;;) {
@@ -1014,7 +1233,7 @@ public final class RenderBrowser {
     private static void startOnSocket(Running r, List<String> cmd) throws Exception {
         List<String> with = new ArrayList<>(cmd);
         with.add(1, "--remote-debugging-port=0");
-        r.process = new ProcessBuilder(with).redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(r.said).start();
+        r.process = surrounded(new ProcessBuilder(with).redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(r.said), r.profile).start();
         // The browser writes its port, then the path of its own socket, once it is listening.
         Path portFile = r.profile.resolve("DevToolsActivePort");
         List<String> lines = List.of();
@@ -1050,9 +1269,11 @@ public final class RenderBrowser {
                 .get(10, TimeUnit.SECONDS);
         r.process.onExit().thenRun(() -> got.add(END));
         r.wire = new Wire() {
-            @Override public synchronized void send(String json) throws IOException {
-                try { socket.sendText(json, true).get(30, TimeUnit.SECONDS); }
+            @Override public synchronized void send(byte[]... parts) throws IOException {
+                r.writing = System.currentTimeMillis();
+                try { socket.sendText(new String(Bytes.concat(parts), StandardCharsets.UTF_8), true).get(Math.max(1_000, deafMs), TimeUnit.MILLISECONDS); }
                 catch (Exception e) { throw new IOException(e); }
+                finally { r.writing = 0; }
             }
             @Override public String next() {
                 try { String m = got.take(); return m == END ? null : m; }
@@ -1067,12 +1288,26 @@ public final class RenderBrowser {
         boolean answering = !r.closed;
         r.closed = true;
         Debug.log("render browser closed");
-        try { if (answering && r.wire != null && r.process != null && r.process.isAlive()) r.wire.send("{\"id\":" + r.ids.incrementAndGet() + ",\"method\":\"Browser.close\"}"); }
-        catch (IOException ignored) { }
-        if (r.process != null) {
-            try { if (!r.process.waitFor(2, TimeUnit.SECONDS)) r.process.destroyForcibly(); }
-            catch (InterruptedException e) { r.process.destroyForcibly(); Thread.currentThread().interrupt(); }
+        if (answering && r.wire != null && r.process != null && r.process.isAlive()) {
+            // Asked to close, but not waited on: a browser that has stopped reading holds whoever is writing to it,
+            // and is let go only when it is ended below.
+            Thread asks = new Thread(() -> {
+                try { r.wire.send(("{\"id\":" + r.ids.incrementAndGet() + ",\"method\":\"Browser.close\"}").getBytes(StandardCharsets.UTF_8)); }
+                catch (IOException | RuntimeException ignored) { }
+            }, "opensuite-render-close");
+            asks.setDaemon(true);
+            asks.start();
         }
+        if (r.process != null) {
+            try {
+                if (!r.process.waitFor(2, TimeUnit.SECONDS)) { r.process.destroyForcibly(); r.process.waitFor(2, TimeUnit.SECONDS); }
+            } catch (InterruptedException e) { r.process.destroyForcibly(); Thread.currentThread().interrupt(); }
+        }
+        cleared(r);
+    }
+
+    /** What is left of a browser that has ended is put away: its channel, its port, whoever waits on it, its folder. */
+    private static void cleared(Running r) {
         if (r.wire != null) r.wire.close();
         try { if (r.sink != null) r.sink.close(); } catch (IOException ignored) { }
         for (CompletableFuture<JsonValue> f : r.asked.values()) f.completeExceptionally(new IOException("the browser closed"));
@@ -1094,6 +1329,7 @@ public final class RenderBrowser {
         r.told.completeExceptionally(new IOException("the browser closed"));
         for (Job j : new ArrayList<>(r.contexts.values())) {
             j.loaded.completeExceptionally(new IOException("the browser closed"));
+            j.fetchers.shutdownNow();
             for (Socket s : j.connections) try { s.close(); } catch (IOException ignored) { }
             if (j.live && !exiting) FRAMES.execute(() -> j.page.lost(false));
         }
@@ -1130,6 +1366,9 @@ public final class RenderBrowser {
             }
         } catch (IOException e) {
             // The browser closed: the channel goes with it.
+        } catch (OutOfMemoryError e) {
+            // A message there was no room for: the browser is closed, and started again for the next page.
+            Debug.log("render browser: no memory for what it sent");
         } finally {
             r.closed = true;
             for (CompletableFuture<JsonValue> f : r.asked.values()) f.completeExceptionally(new IOException("the browser closed"));
@@ -1138,6 +1377,10 @@ public final class RenderBrowser {
     }
 
     private static JsonValue ask(Running r, String session, String method, String params, long waitMs) throws Exception {
+        return ask(r, session, method, params.getBytes(StandardCharsets.UTF_8), waitMs);
+    }
+
+    private static JsonValue ask(Running r, String session, String method, byte[] params, long waitMs) throws Exception {
         int n = r.ids.incrementAndGet();
         CompletableFuture<JsonValue> f = new CompletableFuture<>();
         r.asked.put(n, f);
@@ -1162,9 +1405,16 @@ public final class RenderBrowser {
     }
 
     private static void tell(Running r, int id, String session, String method, String params) throws IOException {
+        tell(r, id, session, method, params.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static final byte[] CLOSING = { '}' };
+
+    /** The parameters go out as they are, beside the rest of the message: a large answer is not copied to be sent. */
+    private static void tell(Running r, int id, String session, String method, byte[] params) throws IOException {
         if (r.closed) throw new IOException("the browser closed");
-        r.wire.send("{\"id\":" + id + (session == null ? "" : ",\"sessionId\":\"" + Cdp.jsonEscape(session) + "\"")
-                + ",\"method\":\"" + method + "\",\"params\":" + params + "}");
+        r.wire.send(("{\"id\":" + id + (session == null ? "" : ",\"sessionId\":\"" + Cdp.jsonEscape(session) + "\"")
+                + ",\"method\":\"" + method + "\",\"params\":").getBytes(StandardCharsets.UTF_8), params, CLOSING);
     }
 
     private static String text(JsonValue v) { return v != null && v.isString() ? v.asString() : null; }
@@ -1286,16 +1536,22 @@ public final class RenderBrowser {
         // Only a GET is ever made for a page, and it is the suite's own: a request of another kind is not sent.
         if (v == Verdict.FETCH && method != null && !method.equals("GET")) v = Verdict.REFUSE;
         // What was fetched for a page before is not fetched again, and is all there is with additional requests off.
-        HttpMessage had = v == Verdict.FETCH ? kept(url) : null;
-        if (had != null && tooLarge(had)) {
+        Kept had = v == Verdict.FETCH ? listed(url) : null;
+        if (had != null && had.tooLarge()) {
             tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
             return;
         }
         if (had != null) {
             j.inFlight.incrementAndGet();
+            // Read back from the file, if that is where it is, away from the thread that hears the browser.
             ANSWERS.execute(() -> {
-                try { fulfil(r, session, id, had, false); }
-                finally { settled(j); }
+                try {
+                    HttpMessage response = j.done || r.closed ? null : had.response();
+                    if (response != null) fulfil(r, session, id, response, false);
+                    else tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
+                } catch (Throwable e) {
+                    tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
+                } finally { settled(j); }
             });
             return;
         }
@@ -1305,7 +1561,7 @@ public final class RenderBrowser {
         }
         j.requests.incrementAndGet();
         j.inFlight.incrementAndGet();
-        FETCHERS.execute(() -> {
+        Runnable fetch = () -> {
             List<Socket> mine = new ArrayList<>();
             try {
                 if (j.done || r.closed) return;
@@ -1325,7 +1581,14 @@ public final class RenderBrowser {
                 j.connections.removeAll(mine);
                 settled(j);
             }
-        });
+        };
+        try {
+            j.fetchers.execute(fetch);
+        } catch (java.util.concurrent.RejectedExecutionException full) {
+            // More waiting than a page is allowed, or the page has been let go.
+            settled(j);
+            tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
+        }
     }
 
     private static void settled(Job j) {
@@ -1334,15 +1597,14 @@ public final class RenderBrowser {
     }
 
     private static void fulfil(Running r, String session, String id, HttpMessage response, boolean page) {
-        // Only so much is on its way to the browser at once. What a packed body comes to is not known until it is unpacked.
-        int room = response.header("Content-Encoding") == null ? megabytes(response.body().length) : HAND_MB;
-        HANDING.acquireUninterruptibly(room);
+        int room = 0;
         try {
             HttpMessage whole = unpacked(response);
-            int needs = megabytes(whole.body().length);
-            if (needs < room) { HANDING.release(room - needs); room = needs; }
+            // Only so much is on its way to the browser at once: counted as it is written out, three times its size.
+            room = megabytes(whole.body().length);
+            HANDING.acquireUninterruptibly(room);
             try {
-                ask(r, session, "Fetch.fulfillRequest", answerOf(id, whole, page));
+                ask(r, session, "Fetch.fulfillRequest", answerOf(id, whole, page), 15_000);
             } catch (Exception e) {
                 // A header the browser will not take: the page is still shown, as plain a response as can be.
                 if (!page || r.closed) throw e;
@@ -1350,17 +1612,18 @@ public final class RenderBrowser {
                 HttpMessage bare = new HttpMessage(Bytes.concat(
                         ("HTTP/1.1 200 OK\r\n" + (type != null && plain(type) ? "Content-Type: " + type + "\r\n" : "") + "\r\n").getBytes(StandardCharsets.ISO_8859_1),
                         whole.body()));
-                tell(r, session, "Fetch.fulfillRequest", answerOf(id, bare, true));
+                tell(r, r.ids.incrementAndGet(), session, "Fetch.fulfillRequest", answerOf(id, bare, true));
             }
         } catch (Throwable e) {
-            // Too large to hand over, or the browser would not take it: the request fails, and the page is not left waiting.
+            // Too large to hand over, packed in a way not undone here, or the browser would not take it:
+            // the request fails, and the page is not left waiting.
             tell(r, session, "Fetch.failRequest", "{\"requestId\":\"" + Cdp.jsonEscape(id) + "\",\"errorReason\":\"Failed\"}");
         } finally {
-            HANDING.release(room);
+            if (room > 0) HANDING.release(room);
         }
     }
 
-    private static int megabytes(int bytes) { return Math.min(HAND_MB, 1 + (bytes >> 20)); }
+    private static int megabytes(int bytes) { return Math.min(HAND_MB, 3 * (1 + (bytes >> 20))); }
 
     private static Shot draw(Running r, Page page) throws Exception {
         Job j = new Job(page);
@@ -1422,6 +1685,8 @@ public final class RenderBrowser {
                 watched = true;
                 j.live = true;
                 page.stop.thenRunAsync(() -> end(r, j), FRAMES);
+                // The browser may have gone between the picture and now: the view is told, as it would have been.
+                if (r.closed && !exiting) FRAMES.execute(() -> page.lost(false));
             }
             return shot;
         } finally {
@@ -1435,6 +1700,7 @@ public final class RenderBrowser {
         j.done = true;
         r.jobs.values().removeIf(other -> other == j);
         r.contexts.values().removeIf(other -> other == j);
+        j.fetchers.shutdownNow();
         for (Socket s : j.connections) try { s.close(); } catch (IOException ignored) { }
         if (!r.closed && j.context != null) tell(r, null, "Target.disposeBrowserContext", "{\"browserContextId\":\"" + Cdp.jsonEscape(j.context) + "\"}");
         lastUsed = System.currentTimeMillis();

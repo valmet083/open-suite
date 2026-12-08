@@ -93,8 +93,25 @@ final class RenderView extends JPanel {
         });
         addHierarchyListener(e -> {
             if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) == 0) return;
-            if (isShowing()) refresh(); else release();
+            if (looking()) refresh(); else release();
+            // A window put away as an icon still counts as showing: the page is let go then, and asked for again after.
+            java.awt.Window in = SwingUtilities.getWindowAncestor(this);
+            if (in != window) {
+                if (window != null) window.removeWindowStateListener(iconified);
+                window = in;
+                if (window != null) window.addWindowStateListener(iconified);
+            }
         });
+    }
+
+    private java.awt.Window window;
+    private final java.awt.event.WindowStateListener iconified = e -> { if (looking()) refresh(); else release(); };
+
+    /** Whether the view is on screen: showing, in a window that has not been put away as an icon. */
+    private boolean looking() {
+        if (!isShowing()) return false;
+        java.awt.Window in = SwingUtilities.getWindowAncestor(this);
+        return !(in instanceof java.awt.Frame f) || (f.getExtendedState() & java.awt.Frame.ICONIFIED) == 0;
     }
 
     /** The response to show, with the request that brought it and where it came from. */
@@ -123,7 +140,7 @@ final class RenderView extends JPanel {
     }
 
     private void refresh() {
-        if (response == null || !isShowing()) return;
+        if (response == null || !looking()) return;
         // Room is kept for the scroll bar, so that it does not push the page sideways.
         int width = body.getWidth() - pictureScroll.getVerticalScrollBar().getPreferredSize().width;
         if (width <= 0 || body.getHeight() <= 0) { SwingUtilities.invokeLater(() -> { if (shown == null && body.getWidth() > 0) refresh(); }); return; }
@@ -136,18 +153,25 @@ final class RenderView extends JPanel {
         if (key.equals(shown)) return;
         if (page != null) { page.cancel(); page = null; }
         shown = key;
-        if (!RenderBrowser.shows(response) || response.body().length > MAX_BODY) { failed((String) null); return; }
+        if (!RenderBrowser.shows(response)) { failed((String) null); return; }
+        if (response.body().length > MAX_BODY) { failed("The response is larger than is drawn (" + (MAX_BODY >> 20) + " MB)."); return; }
         String url = RenderBrowser.addressOf(service, request);
         // A response with nowhere it came from still has to stand somewhere for the browser to show it.
         // The page is given the response as it is now: the editor may change its own while the page is open.
         RenderBrowser.Page opened = new RenderBrowser.Page(url == null ? "http://response.invalid/" : url, response.copy(), width, scale, fetch);
         // The page stays open while the view looks at it, and says so each time it has changed.
         boolean[] changed = { false };
-        opened.watch(shot -> SwingUtilities.invokeLater(() -> {
-            if (page != opened) return;
-            changed[0] = true;
-            picture.set(shot.image, shot.scale);
-        }));
+        // Only the latest is kept for the event thread: pictures do not pile up behind it while it is busy.
+        java.util.concurrent.atomic.AtomicReference<RenderBrowser.Shot> latest = new java.util.concurrent.atomic.AtomicReference<>();
+        opened.watch(shot -> {
+            if (latest.getAndSet(shot) != null) return;
+            SwingUtilities.invokeLater(() -> {
+                RenderBrowser.Shot now = latest.getAndSet(null);
+                if (page != opened || now == null) return;
+                changed[0] = true;
+                picture.set(now.image, now.scale);
+            });
+        });
         // A page the browser closed under is asked for again, unless that has only just happened.
         // One that brought its own part of the browser down would do so again, and is not.
         opened.whenLost(own -> SwingUtilities.invokeLater(() -> {
