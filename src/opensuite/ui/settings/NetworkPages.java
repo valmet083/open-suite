@@ -378,9 +378,9 @@ public final class NetworkPages {
                 () -> s.setBool("http.http2", true),
                 SettingsPage.check(s, "http.http2", true, "Default to HTTP/2 if the server supports it"));
         p.block("Response handling", SettingsPage.Kind.PROJECT, "Controls how the tools handle response bodies and rendered pages.",
-                () -> { s.setBool("http.unpackGzip", true); s.setBool("render.allowHttp", false); },
+                () -> { s.setBool("http.unpackGzip", true); s.setBool("render.allowHttp", true); },
                 SettingsPage.check(s, "http.unpackGzip", true, "Unpack gzip / deflate in responses"),
-                SettingsPage.check(s, "render.allowHttp", false, "Allow the renderer to make HTTP requests (for images, etc.)"));
+                SettingsPage.check(s, "render.allowHttp", true, "Allow the renderer to make HTTP requests (for images, etc.)"));
         return p;
     }
 }

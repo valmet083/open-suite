@@ -162,19 +162,25 @@ public class HttpClient {
      * SNI) on top when the service is secure.
      */
     private static Socket connect(HttpService svc, int connectTimeoutMs, int readTimeoutMs, UpstreamProxy override, String[] alpn) throws Exception {
+        return connect(svc, connectTimeoutMs, readTimeoutMs, override, alpn, null);
+    }
+
+    /** @param cancel  given each socket before it is connected, so that a send can be ended while its connection is still being made; may be null */
+    private static Socket connect(HttpService svc, int connectTimeoutMs, int readTimeoutMs, UpstreamProxy override, String[] alpn,
+                                  Cancel cancel) throws Exception {
         // An upstream proxy the user set for this host comes first: sent on by the engine, the
         // request would leave from there and never pass through it.
         if (override != null && proxyProvider != null && proxyProvider.proxyFor(svc) != null) override = null;
         if (override != null) {
-            try { return connectVia(svc, connectTimeoutMs, readTimeoutMs, override, alpn); }
+            try { return connectVia(svc, connectTimeoutMs, readTimeoutMs, override, alpn, cancel); }
             catch (Exception e) {
                 Debug.log("upstream proxy " + override.host + ":" + override.port
                         + " failed (" + e + "); falling back to a direct connection");
-                return connectVia(svc, connectTimeoutMs, readTimeoutMs, null, alpn); // fail-safe: go direct
+                return connectVia(svc, connectTimeoutMs, readTimeoutMs, null, alpn, cancel); // fail-safe: go direct
             }
         }
         return connectVia(svc, connectTimeoutMs, readTimeoutMs,
-                proxyProvider == null ? null : proxyProvider.proxyFor(svc), alpn);
+                proxyProvider == null ? null : proxyProvider.proxyFor(svc), alpn, cancel);
     }
 
     /**
@@ -187,7 +193,8 @@ public class HttpClient {
         return connect(svc, ct, rt, override, null);
     }
 
-    private static Socket connectVia(HttpService svc, int connectTimeoutMs, int readTimeoutMs, UpstreamProxy up, String[] alpn) throws Exception {
+    private static Socket connectVia(HttpService svc, int connectTimeoutMs, int readTimeoutMs, UpstreamProxy up, String[] alpn,
+                                     Cancel cancel) throws Exception {
         // Settings > Network > Connections: with no upstream proxy for the host, the SOCKS proxy if one is on.
         boolean viaSettings = false;
         if (up == null) {
@@ -197,15 +204,18 @@ public class HttpClient {
         Socket base;
         if (up == null) {
             base = new Socket();
+            if (cancel != null) cancel.use(base);
             // Settings > Network > DNS: overrides, and the preferred address family.
             base.connect(new InetSocketAddress(NetworkConfig.resolve(svc.host()), svc.port()), connectTimeoutMs);
         } else if (up.type == UpstreamProxy.Type.SOCKS) {
             base = new Socket(new java.net.Proxy(java.net.Proxy.Type.SOCKS, new InetSocketAddress(up.host, up.port)));
+            if (cancel != null) cancel.use(base);
             boolean remoteDns = !viaSettings || NetworkConfig.socksResolves();
             base.connect(remoteDns ? InetSocketAddress.createUnresolved(svc.host(), svc.port())
                     : new InetSocketAddress(NetworkConfig.resolve(svc.host()), svc.port()), connectTimeoutMs);
         } else {
             base = new Socket();
+            if (cancel != null) cancel.use(base);
             base.connect(new InetSocketAddress(up.host, up.port), connectTimeoutMs);
             httpConnectTunnel(base, svc, up);
         }
@@ -573,7 +583,7 @@ public class HttpClient {
         Socket sock = kept;
         boolean keep = false;
         try {
-            if (sock == null) sock = connect(svc, opt.connectTimeoutMs, opt.readTimeoutMs, opt.upstream);
+            if (sock == null) sock = connect(svc, opt.connectTimeoutMs, opt.readTimeoutMs, opt.upstream, null, opt.cancel);
             else sock.setSoTimeout(opt.readTimeoutMs);
             if (opt.cancel != null) opt.cancel.use(sock);
             try { r.remoteIp = ((InetSocketAddress) sock.getRemoteSocketAddress()).getAddress().getHostAddress(); }

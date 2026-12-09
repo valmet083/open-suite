@@ -202,7 +202,6 @@ public class MessageEditor extends JPanel {
     }
     private final JTextArea rawArea = new JTextArea();
     private final HexView hexView;
-    private final JEditorPane renderPane = new JEditorPane();
 
     private final JTextField searchField = Ui.field("");
     private final JLabel matchLabel = Ui.label("0 highlights");
@@ -258,10 +257,6 @@ public class MessageEditor extends JPanel {
         rawArea.setTabSize(4);
         rawArea.setBackground(Theme.CONTENT);
 
-        renderPane.setEditable(false);
-        renderPane.setBackground(Theme.CONTENT);
-        renderPane.setEditorKit(Untrusted.kit());   // page colours from the theme; a rendered page loads nothing
-
         views.setFont(Ui.PLAIN);
         // Never wrap onto a second row: the toolbar marks share the tab line, so
         // a narrow editor scrolls its tabs rather than stacking them.
@@ -276,7 +271,7 @@ public class MessageEditor extends JPanel {
         rawScroll.setRowHeaderView(new LineGutter(rawArea));
         prettyView = prettyScroll;
         rawView = rawScroll;
-        renderView = Ui.scroll(renderPane);
+        renderView = new RenderView();
         applyViewSettings();
         // Hotkeys reach the context menu's items from wherever in the editor the focus is.
         java.util.function.Supplier<JPopupMenu> menuForHotkeys = this::buildMenu;
@@ -284,7 +279,12 @@ public class MessageEditor extends JPanel {
         Hotkeys.act(this, "Search in editor", () -> { searchField.requestFocusInWindow(); searchField.selectAll(); });
         Hotkeys.act(this, "Next search result in editor", () -> highlightMatches(1));
         Hotkeys.act(this, "Previous search result in editor", () -> highlightMatches(-1));
-        views.addChangeListener(e -> { if (!rebuildingViews) onViewChanged(); });
+        views.addChangeListener(e -> {
+            if (rebuildingViews) return;
+            // Render is gone back to for the next response it can show, while it is the view that was chosen.
+            if (!renderSwitch) renderWanted = views.getSelectedComponent() == renderView;
+            onViewChanged();
+        });
         watchSettings(this);
 
         noteLabel.setFont(Ui.PLAIN);
@@ -1186,7 +1186,8 @@ public class MessageEditor extends JPanel {
 
     private Component prettyScroll() { return prettyView; }
 
-    private JScrollPane prettyView, rawView, renderView;
+    private JScrollPane prettyView, rawView;
+    private RenderView renderView;
     private boolean rebuildingViews;
     private String viewSignature;
 
@@ -1406,13 +1407,15 @@ public class MessageEditor extends JPanel {
         if (!WATCHED.add(st)) return;
         st.addListener(key -> {
             if (key == null || !(key.startsWith("editor.request.") || key.startsWith("editor.response.")
-                    || key.startsWith("inspector.") || key.startsWith("sidepanel."))) return;
+                    || key.startsWith("inspector.") || key.startsWith("sidepanel.")
+                    || key.equals("render.allowHttp") || key.startsWith("browser."))) return;
             SwingUtilities.invokeLater(() -> {
                 List<MessageEditor> all;
                 synchronized (LIVE) { all = new ArrayList<>(LIVE); }
                 for (MessageEditor ed : all) {
                     if (ed.settings() != st) continue;
                     if (key.startsWith("editor.")) ed.applyViewSettings();
+                    else if (key.startsWith("render.") || key.startsWith("browser.")) ed.showRender();
                     else if (key.startsWith("inspector.")) ed.inspector.rebuild();
                     else ed.placeDock();
                 }
@@ -1548,40 +1551,36 @@ public class MessageEditor extends JPanel {
         inspector.rebuild();
         for (Runnable r : messageListeners) r.run();
         applyHideWhenEmpty();
-        if ((flags & RESPONSE) != 0 && views.getSelectedIndex() == views.indexOfTab("Render")) renderHtml();
+        showRender();
         updateSelectionLabel();
     }
 
-    private void renderHtml() {
-        try {
-            String body = message.bodyText();
-            if (body == null) body = "";
-            // A huge body would make the sanitising regexes below run for a long
-            // time on the event thread; do not attempt to render it inline.
-            if (body.length() > MAX_DECORATE_CHARS) {
-                renderPane.setText("<html><body><i>Response too large to render inline "
-                        + "(" + (body.length() / 1024) + " KB). Use the Raw view.</i></body></html>");
-                renderPane.setCaretPosition(0);
-                return;
-            }
-            // Scripts are taken out so their text is not shown. Nothing the page names is
-            // fetched, whatever its address or quoting: the kit loads nothing (see Untrusted).
-            body = body.replaceAll("(?is)<script.*?</script>", "")
-                       .replaceAll("(?i)<link[^>]*>", "");
-            // Reset the document before each render. Reusing the previous
-            // HTMLDocument makes JEditorPane keep showing the earlier page (or
-            // nothing at all) on the next setText, which is why most responses
-            // came up blank. A fresh document forces a clean re-parse every time.
-            renderPane.setDocument(renderPane.getEditorKit().createDefaultDocument());
-            if (body.isBlank()) {
-                renderPane.setText("<html><body><i>No HTML body to render.</i></body></html>");
-            } else {
-                renderPane.setText(body);
-            }
-            renderPane.setCaretPosition(0);
-        } catch (Exception e) {
-            renderPane.setText("<html><body><i>Could not render this response.</i></body></html>");
+    /** Whether Render is the view that was chosen, and whether it is this editor, not its user, changing views. */
+    private boolean renderWanted, renderSwitch;
+
+    /**
+     * The Render view draws the response while it is the view looked at, and
+     * keeps nothing of it otherwise. A response it does not show (an empty
+     * one, a download, JSON) has the first view in its place, and Render
+     * cannot be chosen for it.
+     */
+    private void showRender() {
+        int tab = views.indexOfComponent(renderView);
+        if (tab < 0) { renderView.clear(); return; }
+        boolean can = (flags & RESPONSE) != 0 && opensuite.proxy.RenderBrowser.shows(message);
+        boolean selected = views.getSelectedComponent() == renderView;
+        views.setEnabledAt(tab, can);
+        if (selected && can) renderWanted = true;
+        boolean leave = selected && !can, back = !selected && can && renderWanted;
+        if ((leave || back) && views.getTabCount() > 1 && !renderSwitch) {
+            renderSwitch = true;
+            // The change of view comes back here, to show the response or to let go of it.
+            try { views.setSelectedIndex(back ? tab : tab == 0 ? 1 : 0); }
+            finally { renderSwitch = false; }
+            return;
         }
+        if (selected && can) renderView.show(settings(), service, relatedRequest, message);
+        else renderView.clear();
     }
 
     /** Keep the footer's count and the Inspector's Selection widget in step with the caret. */

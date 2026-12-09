@@ -338,6 +338,8 @@ public final class StateIO {
      */
     public static int restore(SuiteContext ctx, File file) throws Exception {
         opening = file;
+        // What the Render view fetched for pages belongs to the project that was open.
+        opensuite.proxy.RenderBrowser.forget();
         installId(ctx.settings());
         if (ProjectStore.looksLikeStore(file)) return openV7(ctx, file);
         int n = restoreV6(ctx, file);

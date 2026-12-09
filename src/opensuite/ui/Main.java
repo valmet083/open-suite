@@ -131,6 +131,8 @@ public class Main {
             // proxying session stays bounded.
             ctx.store().useDiskStore(home.resolve("traffic"));
             ctx.wsStore().useDiskStore(home.resolve("ws-traffic"));
+            // What the Render view fetches for pages is kept the same way.
+            opensuite.proxy.RenderBrowser.keepOnDisk(home.resolve("render"));
             SuiteFrame frame = new SuiteFrame(ctx, TITLE);
             ctx.restApi().sync();   // listens only if Settings > Suite > REST API has it running
             // Settings > Suite > Performance: the memory limit goes to the launchers, the log runs while ticked.

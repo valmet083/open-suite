@@ -160,8 +160,8 @@ public final class InterfacePages {
                 cs[0], cs[1], cs[2], Ui.row(cs[3], charset));
         p.block("HTML rendering", SettingsPage.Kind.USER,
                 "Controls whether the Render view may fetch images, stylesheets and scripts referenced by a page.",
-                () -> s.setBool("render.allowHttp", false),
-                SettingsPage.check(s, "render.allowHttp", false, "Make additional HTTP requests if required to render the page"));
+                () -> s.setBool("render.allowHttp", true),
+                SettingsPage.check(s, "render.allowHttp", true, "Make additional HTTP requests if required to render the page"));
         p.block("HTTP message search", SettingsPage.Kind.USER,
                 "Default options for the search bar at the bottom of each message editor.",
                 () -> SettingsPage.clearPrefix(s, "editor.search."),
