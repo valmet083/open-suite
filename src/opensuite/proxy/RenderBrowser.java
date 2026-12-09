@@ -337,7 +337,7 @@ public final class RenderBrowser {
                 Debug.log("render: could not write what a page fetched: " + e);
                 // The file was closed under the write and nothing in it can be read back: all of it is let go,
                 // and the next response is kept in a new one.
-                if (e instanceof java.nio.channels.ClosedChannelException) synchronized (KEPT) { if (disk == to) forget(); }
+                if (e instanceof java.nio.channels.ClosedChannelException) forget(to);
                 return;
             } finally {
                 if (stopped) Thread.currentThread().interrupt();
@@ -372,9 +372,13 @@ public final class RenderBrowser {
     }
 
     /** Forget everything that was fetched for pages. */
-    public static void forget() {
+    public static void forget() { forget(null); }
+
+    /** The same, and when a file is given only while it is still the one being written. */
+    private static void forget(opensuite.core.ProjectStore only) {
         opensuite.core.ProjectStore was;
         synchronized (KEPT) {
+            if (only != null && disk != only) return;
             era++;
             KEPT.clear();
             keptCost = 0;
@@ -949,6 +953,8 @@ public final class RenderBrowser {
         String binary = EmbeddedBrowser.findBinary();
         if (binary == null) throw new Unavailable(EmbeddedBrowser.NO_BROWSER, false);
         if (!noSandbox && !EmbeddedBrowser.sandboxWorks()) throw new Unavailable("The system does not permit the browser's sandbox.", true);
+        Long silent = SILENT.get(binary);
+        if (silent != null && spends && System.currentTimeMillis() - silent < SILENT_MS) throw new Unavailable(UNSPENT, false);
         // What the browser calls itself is given to it as it starts, so the first time it is started twice:
         // once to ask, and again without the word that says it has no window.
         Identity who = KNOWN.get(binary);
@@ -1008,22 +1014,41 @@ public final class RenderBrowser {
             r.spending = session;
             ask(r, session, "Log.enable", "{}", 10_000);
             // As a page would: an address the suite itself sends the browser to counts as typed, and is let through.
-            // The first time it says nothing. Once it refuses, and says so in the page's log, the once is gone.
-            String go = "{\"expression\":\"location.href='" + NOWHERE + "'\"}";
+            // The first time it says nothing, or that no program takes the address. Once it refuses for want of a
+            // click, and says so in the page's log, the once is gone.
+            String go = "{\"expression\":\"location.href='" + spendsOn + "'\"}";
             JsonValue said = null;
-            for (long until = System.currentTimeMillis() + SPEND_MS; said == null && System.currentTimeMillis() < until; ) {
+            for (long until = System.currentTimeMillis() + spendMs; said == null && System.currentTimeMillis() < until; ) {
                 ask(r, session, "Runtime.evaluate", go, 10_000);
                 try { said = r.spent.get(100, TimeUnit.MILLISECONDS); } catch (java.util.concurrent.TimeoutException quiet) { }
             }
             // Without its word that the once is gone, a page could have the machine's mail program started.
-            if (said == null) throw new IOException("the browser did not say it would start no other program for a page");
+            if (said == null) throw new Unspent();
             Debug.log("render browser: " + text(said.get("entry") == null ? null : said.get("entry").get("text")));
         } finally {
             r.spending = null;
             tell(r, null, "Target.closeTarget", "{\"targetId\":\"" + Cdp.jsonEscape(target) + "\"}");
         }
     }
-    private static final long SPEND_MS = 5_000;
+    /**
+     * Whether a line of a page's log is the browser refusing the address because nobody clicked: what it says when
+     * the once is gone. It also says "Not allowed to launch" of an address something else stopped, a policy of the
+     * machine's for one, with the once still there, and "Failed to launch" of one no program takes; neither is this.
+     */
+    static boolean refusedUnasked(String says) {
+        return says != null && says.contains("'" + NOWHERE + "'") && says.contains("user gesture");
+    }
+    /** How long the browser is given to answer, and (for the tests) the address it is sent to. */
+    static volatile long spendMs = 5_000;
+    static volatile String spendsOn = NOWHERE;
+    static final String UNSPENT = "The browser did not say that it starts no other program for a page.";
+    /** Thrown for a browser that gave no such word. */
+    private static final class Unspent extends IOException {
+        Unspent() { super(UNSPENT); }
+    }
+    /** The browsers that gave none, and when: one is not started again for every page, and is tried again after a while. */
+    static final Map<String, Long> SILENT = new ConcurrentHashMap<>();
+    private static final long SILENT_MS = 60_000;
     /** For the tests: whether the once is used up, and a folder for the browser to look for programs in first. */
     static volatile boolean spends = true;
     static volatile String programsFirst;
@@ -1112,6 +1137,10 @@ public final class RenderBrowser {
             close(r);
             boolean sandbox = EmbeddedBrowser.refusesSandbox(text) || text.contains("--no-sandbox");
             Debug.log("render browser did not start: " + e + (text.isBlank() ? "" : "\n" + text.strip()));
+            if (e instanceof Unspent) {
+                SILENT.put(binary, System.currentTimeMillis());
+                throw new Unavailable(UNSPENT, false);
+            }
             throw new Unavailable(sandbox ? "The system does not permit the browser's sandbox." : "The browser could not be started.", sandbox);
         }
         return r;
@@ -1510,7 +1539,9 @@ public final class RenderBrowser {
         }
         if (session.equals(r.spending)) {
             // The browser says in the page's log what became of the address it was sent to.
-            if (method.equals("Log.entryAdded")) r.spent.complete(params);
+            // Only its refusal of that address for want of a click counts: anything else in the log is not its answer.
+            JsonValue entry = method.equals("Log.entryAdded") ? params.get("entry") : null;
+            if (entry != null && refusedUnasked(text(entry.get("text")))) r.spent.complete(params);
             return;
         }
         if (session.equals(r.asking)) {

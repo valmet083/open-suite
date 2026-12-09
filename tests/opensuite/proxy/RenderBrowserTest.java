@@ -213,6 +213,26 @@ public final class RenderBrowserTest {
             Expect.equal(RenderBrowser.verdict("http://127.0.0.1:8080/x", "Fetch", false, true, 9222), RenderBrowser.Verdict.FETCH, "another port of this machine is a target like any other");
             Expect.equal(RenderBrowser.verdict("http://127.0.0.1:9222/x", "Fetch", false, true, 0), RenderBrowser.Verdict.FETCH, "and with the browser on its pipes there is no such port");
         });
+        Harness.test("the folder a test gives is where the browser looks for programs first", () -> {
+            RenderBrowser.programsFirst = "/opensuite/test/programs";
+            try {
+                ProcessBuilder pb = RenderBrowser.surrounded(new ProcessBuilder("browser"), java.nio.file.Path.of("profile"));
+                String path = pb.environment().get("PATH");
+                Expect.isTrue(path != null && (path.equals("/opensuite/test/programs") || path.startsWith("/opensuite/test/programs" + java.io.File.pathSeparator)), "ahead of the rest: " + path);
+            } finally {
+                RenderBrowser.programsFirst = null;
+            }
+            Expect.isFalse(String.valueOf(RenderBrowser.surrounded(new ProcessBuilder("browser"), java.nio.file.Path.of("profile")).environment().get("PATH")).contains("/opensuite/test/programs"),
+                    "and nowhere when none is given");
+        });
+        Harness.test("only the browser's refusal for want of a click is taken as its word that it starts no program", () -> {
+            String at = "'" + RenderBrowser.NOWHERE + "'";
+            Expect.isTrue(RenderBrowser.refusedUnasked("Not allowed to launch " + at + " because a user gesture is required."), "what it says once the one time is gone");
+            Expect.isFalse(RenderBrowser.refusedUnasked("Not allowed to launch " + at + "."), "stopped by something else, the one time is still there");
+            Expect.isFalse(RenderBrowser.refusedUnasked("Failed to launch " + at + " because the scheme does not have a registered handler."), "nor is this it");
+            Expect.isFalse(RenderBrowser.refusedUnasked("Not allowed to launch 'mailto:a@app.example' because a user gesture is required."), "nor what it says of another address");
+            Expect.isFalse(RenderBrowser.refusedUnasked(null), "nor nothing");
+        });
         Harness.test("the address a response from nowhere is shown at is not looked up", () -> {
             for (String host : new String[] { "invalid", "INVALID", "opensuite.invalid", "a.b.Invalid", "x.invalid.", "invalid." })
                 Expect.equal(RenderBrowser.verdict("http://" + host + "/x.css", "Stylesheet", false, true, 0), RenderBrowser.Verdict.REFUSE, host);
@@ -926,8 +946,9 @@ public final class RenderBrowserTest {
                     for (boolean spends : ways) {
                         RenderBrowser.shutdown();
                         RenderBrowser.spends = spends;
-                        for (String sends : pages) {
-                            RenderBrowser.Page shown = new RenderBrowser.Page(url, html(sends), 400, 1, false);
+                        // With additional requests off, and the first of them again with requests on.
+                        for (int i = 0; i <= pages.length; i++) {
+                            RenderBrowser.Page shown = new RenderBrowser.Page(url, html(pages[i % pages.length]), 400, 1, i == pages.length);
                             shown.watch(shot -> { });
                             render(shown, settings);
                             pause(1_500);
@@ -942,7 +963,36 @@ public final class RenderBrowserTest {
                     RenderBrowser.shutdown();
                     RenderBrowser.spends = true;
                     RenderBrowser.programsFirst = null;
+                    for (String name : new String[] { "xdg-email", "xdg-open", "started.txt" }) dir.resolve(name).toFile().delete();
+                    dir.toFile().delete();
                 }
+            });
+
+            Harness.test("a browser that does not say it starts no program for a page is not used", () -> {
+                RenderBrowser.shutdown();
+                // Sent to an address it has nothing to say about, the browser gives no answer.
+                RenderBrowser.spendsOn = "about:blank#nothing";
+                RenderBrowser.spendMs = 1_000;
+                try {
+                    String why = null;
+                    try { RenderBrowser.render(new RenderBrowser.Page(url, html("<body>"), 400, 1, false), settings); }
+                    catch (RenderBrowser.Unavailable e) { why = e.getMessage(); }
+                    Expect.equal(why, RenderBrowser.UNSPENT, "no page is drawn, and the view is told why");
+                    Expect.isFalse(RenderBrowser.open(), "the browser is closed");
+                    long began = System.currentTimeMillis();
+                    why = null;
+                    try { RenderBrowser.render(new RenderBrowser.Page(url, html("<body>"), 400, 1, false), settings); }
+                    catch (RenderBrowser.Unavailable e) { why = e.getMessage(); }
+                    Expect.equal(why, RenderBrowser.UNSPENT, "the next page is told the same");
+                    Expect.isTrue(System.currentTimeMillis() - began < 500, "without the browser being started for it again");
+                } finally {
+                    RenderBrowser.spendsOn = RenderBrowser.NOWHERE;
+                    RenderBrowser.spendMs = 5_000;
+                    RenderBrowser.SILENT.clear();
+                    RenderBrowser.shutdown();
+                }
+                Expect.equal(colour(render(new RenderBrowser.Page(url, html("<body style='margin:0;background:rgb(0,128,0)'>"), 400, 1, false), settings), 20, 20), GREEN,
+                        "one that does say so draws the next");
             });
 
             Harness.test("one page going wrong leaves the browser, and another's page, as they were", () -> {
