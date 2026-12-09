@@ -749,8 +749,9 @@ public final class RenderBrowserTest {
                 for (boolean fetch : new boolean[] { false, true }) {
                     RenderBrowser.forget();
                     server.seen.clear();
+                    long began = System.currentTimeMillis();
                     RenderBrowser.Shot shot = render(new RenderBrowser.Page(url, html(sockets), 400, 1, fetch), settings);
-                    Expect.equal(colour(shot, 20, 20), GREEN, "the script ran to its end");
+                    Expect.equal(colour(shot, 20, 20), GREEN, "the script ran to its end, drawn in " + (System.currentTimeMillis() - began) + " ms with requests " + (fetch ? "on" : "off"));
                     Expect.equal(colour(shot, 20, 70), GREEN, "a window it opens is given to it, as in a browser");
                     for (String never : new String[] { "/ws", "/beacon", "/popup", "/sw.js" })
                         Expect.isFalse(server.seen.contains(never), never + " is not asked for with requests " + (fetch ? "on" : "off") + ": " + server.seen);
@@ -762,16 +763,19 @@ public final class RenderBrowserTest {
                 RenderBrowser.forget();
                 server.seen.clear();
                 String changing = "<body style='margin:0;background:#fff'><script>"
-                        + "setTimeout(function(){document.body.style.background='rgb(0,128,0)'},1500);"
+                        + "setTimeout(function(){document.body.style.background='rgb(0,128,0)';fetch('/is-'+document.visibilityState).catch(function(){})},1500);"
                         + "setInterval(function(){fetch('/tick').catch(function(){})},100);</script>";
                 List<RenderBrowser.Shot> later = Collections.synchronizedList(new ArrayList<>());
                 RenderBrowser.Page watched = new RenderBrowser.Page(url, html(changing), 400, 1, true).watch(later::add);
+                // Whatever is found wanting, the page is let go: left open it goes on asking through the tests that follow.
+                try {
                 RenderBrowser.Shot first = render(watched, settings);
                 Expect.equal(colour(first, 20, 20), WHITE, "its first picture is of the page as it loaded");
                 boolean green = false;
                 for (long until = System.currentTimeMillis() + 8_000; !green && System.currentTimeMillis() < until; pause(100))
                     synchronized (later) { for (RenderBrowser.Shot shot : later) green |= colour(shot, 20, 20).equals(GREEN); }
-                Expect.isTrue(green, "a later picture shows what its script did since: " + later.size() + " pictures");
+                Expect.isTrue(green, "a later picture shows what its script did since: " + later.size() + " pictures, and the page counts itself "
+                        + (server.seen.contains("/is-visible") ? "visible" : server.seen.contains("/is-hidden") ? "hidden" : "neither seen nor hidden yet"));
                 Expect.isTrue(server.seen.contains("/tick"), "its scripts go on running, and asking: " + server.seen.size() + " requests");
                 RenderBrowser.idleMs = 0;
                 RenderBrowser.closeIfIdle();
@@ -785,7 +789,10 @@ public final class RenderBrowserTest {
                 Expect.equal(later.size(), pictures, "and no more pictures of it come");
                 RenderBrowser.closeIfIdle();
                 Expect.isFalse(RenderBrowser.open(), "and the browser is closed when it has been idle");
-                RenderBrowser.idleMs = 120_000;
+                } finally {
+                    watched.cancel();
+                    RenderBrowser.idleMs = 120_000;
+                }
             });
 
             Harness.test("a script that never ends does not take the browser with it", () -> {
@@ -1004,6 +1011,7 @@ public final class RenderBrowserTest {
                 java.util.concurrent.atomic.AtomicInteger pictures = new java.util.concurrent.atomic.AtomicInteger(), lost = new java.util.concurrent.atomic.AtomicInteger();
                 String changing = "<body style='margin:0'><script>var n=0;setInterval(function(){document.body.style.background=(n++%2)?'#fff':'rgb(0,128,0)'},200)</script>";
                 RenderBrowser.Page looked = new RenderBrowser.Page(url, html(changing), 400, 1, false).watch(shot -> pictures.incrementAndGet()).whenLost(own -> { if (!own) lost.incrementAndGet(); });
+                try {
                 render(looked, settings);
                 RenderBrowser.Unavailable why = null;
                 try { RenderBrowser.render(new RenderBrowser.Page("no address at all", html("<p>x"), 400, 1, false), settings); }
@@ -1018,7 +1026,9 @@ public final class RenderBrowserTest {
                 for (long until = System.currentTimeMillis() + 3_000; lost.get() == 0 && System.currentTimeMillis() < until; ) pause(50);
                 pause(200);
                 Expect.equal(lost.get(), 1, "when the browser does go, the view is told, once");
-                looked.cancel();
+                } finally {
+                    looked.cancel();
+                }
             });
 
             Harness.test("a page's WebRTC sends nothing from this machine", () -> {

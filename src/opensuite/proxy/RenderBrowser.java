@@ -830,6 +830,8 @@ public final class RenderBrowser {
         volatile boolean live;
         /** The browser's latest picture of the page, as it sent it. */
         volatile String latest;
+        /** The last picture given to the view, so that none is given twice. */
+        String handed;
         volatile long frameAt;
         /** The requests it has out now: each is ended when the page is let go, which closes its connection. */
         final java.util.Set<HttpClient.Cancel> sends = ConcurrentHashMap.newKeySet();
@@ -1631,15 +1633,20 @@ public final class RenderBrowser {
         FRAMES.schedule(() -> {
             j.frameAt = System.currentTimeMillis();
             if (j.done || r.closed) return;
-            Consumer<Shot> watcher = j.page.watcher;
-            if (j.live && watcher != null && !j.page.cancelled()) {
-                try {
-                    BufferedImage image = picture(data);
-                    if (image != null) watcher.accept(new Shot(image, image.getWidth() / (double) j.page.width));
-                } catch (RuntimeException e) { Debug.log("render view: " + e); }
-            }
+            hand(j, data);
             tell(r, j.session, "Page.screencastFrameAck", "{\"sessionId\":" + ack + "}");
         }, wait, TimeUnit.MILLISECONDS);
+    }
+
+    /** A later picture of a page is given to the view looking at it, once. Only the thread that paces the pictures calls this. */
+    private static void hand(Job j, String data) {
+        Consumer<Shot> watcher = j.page.watcher;
+        if (!j.live || watcher == null || j.page.cancelled() || data == j.handed) return;
+        j.handed = data;
+        try {
+            BufferedImage image = picture(data);
+            if (image != null) watcher.accept(new Shot(image, image.getWidth() / (double) j.page.width));
+        } catch (RuntimeException e) { Debug.log("render view: " + e); }
     }
 
     private static BufferedImage picture(String data) {
@@ -1805,6 +1812,7 @@ public final class RenderBrowser {
                     && (j.inFlight.get() > 0 || System.currentTimeMillis() - j.lastActivity < QUIET_MS)) Thread.sleep(40);
             if (page.cancelled()) throw new Unavailable("Another page was asked for.", false, true);
             BufferedImage image = null;
+            String before = j.latest;
             try {
                 JsonValue shot = ask(r, j.session, "Page.captureScreenshot", "{\"format\":\"png\"}", 5_000);
                 image = picture(shot == null ? null : text(shot.get("data")));
@@ -1826,6 +1834,10 @@ public final class RenderBrowser {
                 // The page stays as it is, and its later pictures are handed on, until the view lets go of it.
                 watched = true;
                 j.live = true;
+                // What the browser drew while the first picture was being taken came before anyone was looking, and may show
+                // more than that picture does: it is handed on now, or the view would wait for the page's next change to see it.
+                String since = j.latest;
+                if (since != before) FRAMES.execute(() -> hand(j, since));
                 page.stop.thenRunAsync(() -> end(r, j), FRAMES);
                 // The browser may have gone between the picture and now: the view is told, as it would have been.
                 if (r.closed && !exiting) FRAMES.execute(() -> page.lost(false));
