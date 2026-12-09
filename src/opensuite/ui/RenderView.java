@@ -108,9 +108,10 @@ final class RenderView extends JPanel {
 
     /** Taken out of its window, the view no longer listens to it: the window would hold it, and its response, for good. */
     @Override public void removeNotify() {
+        // Leaving tells the hierarchy listener, which still finds the window and would listen to it again: taken off after.
+        super.removeNotify();
         if (window != null) window.removeWindowStateListener(iconified);
         window = null;
-        super.removeNotify();
     }
     private final java.awt.event.WindowStateListener iconified = e -> { if (looking()) refresh(); else release(); };
 

@@ -269,10 +269,8 @@ public final class RenderBrowser {
      * rather than in memory. The file is new each time everything is forgotten and gone on exit.
      */
     public static void keepOnDisk(java.nio.file.Path dir) {
-        synchronized (KEPT) {
-            keepIn = dir;
-            forget();
-        }
+        synchronized (KEPT) { keepIn = dir; }
+        forget();
     }
 
     /** The file what is fetched goes to, opened when first written to; null when there is none to be had. */
@@ -290,9 +288,8 @@ public final class RenderBrowser {
         return disk;
     }
 
-    private static void closeDisk() {
-        opensuite.core.ProjectStore was = disk;
-        disk = null;
+    /** Closing writes the file out first, which takes as long as the file is large: not done while the list is held. */
+    private static void closed(opensuite.core.ProjectStore was) {
         if (was == null) return;
         try { was.close(); } catch (IOException ignored) { }
         try { java.nio.file.Files.deleteIfExists(was.path()); } catch (IOException ignored) { }
@@ -338,6 +335,9 @@ public final class RenderBrowser {
                 k = new Kept(key, null, to, to.append(opensuite.core.ProjectStore.BODY, response.raw()), response.length());
             } catch (IOException | RuntimeException e) {
                 Debug.log("render: could not write what a page fetched: " + e);
+                // The file was closed under the write and nothing in it can be read back: all of it is let go,
+                // and the next response is kept in a new one.
+                if (e instanceof java.nio.channels.ClosedChannelException) synchronized (KEPT) { if (disk == to) forget(); }
                 return;
             } finally {
                 if (stopped) Thread.currentThread().interrupt();
@@ -373,12 +373,15 @@ public final class RenderBrowser {
 
     /** Forget everything that was fetched for pages. */
     public static void forget() {
+        opensuite.core.ProjectStore was;
         synchronized (KEPT) {
             era++;
             KEPT.clear();
             keptCost = 0;
-            closeDisk();
+            was = disk;
+            disk = null;
         }
+        closed(was);
     }
 
     // ---- what a request of the page's is answered with ----
@@ -777,6 +780,9 @@ public final class RenderBrowser {
         /** The page opened to hear what the browser says of itself, and where what it sent is put. */
         volatile String asking;
         final CompletableFuture<JsonValue> told = new CompletableFuture<>();
+        /** The session of the page that uses up the browser's one unasked start of another program, and what it said of it. */
+        volatile String spending;
+        final CompletableFuture<JsonValue> spent = new CompletableFuture<>();
         final AtomicInteger ids = new AtomicInteger();
         final Map<Integer, CompletableFuture<JsonValue>> asked = new ConcurrentHashMap<>();
         /** The pages open now, by each session that speaks for one (its own, and its workers') and by browsing context. */
@@ -984,6 +990,44 @@ public final class RenderBrowser {
         return agent == null || !plain(agent) ? null : agent.replace("HeadlessChrome/", "Chrome/");
     }
 
+    /** An address of a kind no program on any machine takes. */
+    static final String NOWHERE = "opensuite-nothing:";
+
+    /**
+     * A browser hands an address such as mailto: to the machine's program for it when a page sends itself or a
+     * frame there, without asking: once, and then not again until someone has clicked or typed in it. Nobody
+     * does here. So that once is used up as the browser starts, on an address nothing takes, and a page finds
+     * it gone. No request is involved, so nothing else here would stop it.
+     */
+    private static void spend(Running r) throws Exception {
+        String target = text(ask(r, null, "Target.createTarget", "{\"url\":\"about:blank\"}", 10_000).get("targetId"));
+        if (target == null) throw new IOException("the browser opened no page");
+        try {
+            String session = text(ask(r, null, "Target.attachToTarget", "{\"targetId\":\"" + Cdp.jsonEscape(target) + "\",\"flatten\":true}", 10_000).get("sessionId"));
+            if (session == null) throw new IOException("the browser gave no session");
+            r.spending = session;
+            ask(r, session, "Log.enable", "{}", 10_000);
+            // As a page would: an address the suite itself sends the browser to counts as typed, and is let through.
+            // The first time it says nothing. Once it refuses, and says so in the page's log, the once is gone.
+            String go = "{\"expression\":\"location.href='" + NOWHERE + "'\"}";
+            JsonValue said = null;
+            for (long until = System.currentTimeMillis() + SPEND_MS; said == null && System.currentTimeMillis() < until; ) {
+                ask(r, session, "Runtime.evaluate", go, 10_000);
+                try { said = r.spent.get(100, TimeUnit.MILLISECONDS); } catch (java.util.concurrent.TimeoutException quiet) { }
+            }
+            // Without its word that the once is gone, a page could have the machine's mail program started.
+            if (said == null) throw new IOException("the browser did not say it would start no other program for a page");
+            Debug.log("render browser: " + text(said.get("entry") == null ? null : said.get("entry").get("text")));
+        } finally {
+            r.spending = null;
+            tell(r, null, "Target.closeTarget", "{\"targetId\":\"" + Cdp.jsonEscape(target) + "\"}");
+        }
+    }
+    private static final long SPEND_MS = 5_000;
+    /** For the tests: whether the once is used up, and a folder for the browser to look for programs in first. */
+    static volatile boolean spends = true;
+    static volatile String programsFirst;
+
     /** The headers of a request in which a browser names its make, in the order it is asked about them. */
     static Map<String, String> hints(Map<String, String> headers) {
         Map<String, String> out = new java.util.LinkedHashMap<>();
@@ -1059,6 +1103,7 @@ public final class RenderBrowser {
             // The first answer shows the browser is up and listening.
             JsonValue version = ask(r, null, "Browser.getVersion", "{}", 20_000);
             r.reported = version == null ? null : text(version.get("userAgent"));
+            if (spends) spend(r);
             // A window a page opens is heard of here, and closed.
             ask(r, null, "Target.setDiscoverTargets", "{\"discover\":true}");
         } catch (Exception e) {
@@ -1197,6 +1242,8 @@ public final class RenderBrowser {
      */
     static ProcessBuilder surrounded(ProcessBuilder pb, Path profile) {
         pb.environment().put("BREAKPAD_DUMP_LOCATION", profile.resolve("crashes").toString());
+        String first = programsFirst;
+        if (first != null) pb.environment().merge("PATH", first, (was, add) -> add + File.pathSeparator + was);
         return pb;
     }
 
@@ -1459,6 +1506,11 @@ public final class RenderBrowser {
         if (params == null) return;
         if (session == null) {
             if (method.equals("Target.targetCreated")) opened(r, params.get("targetInfo"));
+            return;
+        }
+        if (session.equals(r.spending)) {
+            // The browser says in the page's log what became of the address it was sent to.
+            if (method.equals("Log.entryAdded")) r.spent.complete(params);
             return;
         }
         if (session.equals(r.asking)) {

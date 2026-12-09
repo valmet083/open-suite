@@ -886,6 +886,9 @@ public final class RenderBrowserTest {
                 waiting.watch(shot -> { });
                 try {
                     render(waiting, settings);
+                    for (long until = System.currentTimeMillis() + 5_000; server.seen.size() < 6 && System.currentTimeMillis() < until; ) pause(50);
+                    pause(300);
+                    Expect.equal(server.seen.size(), 6, "six of the waiting page's eight requests are out, and no more while none of them ends: " + server.seen);
                     long began = System.currentTimeMillis();
                     RenderBrowser.Shot other = render(new RenderBrowser.Page(url, html("<link rel=stylesheet href='/quick.css'><body>"), 400, 1, true), settings);
                     long took = System.currentTimeMillis() - began;
@@ -897,6 +900,48 @@ public final class RenderBrowserTest {
                     RenderBrowser.loadMs = 10_000;
                     RenderBrowser.settleMs = 3_000;
                     server.held.clear();
+                }
+            });
+
+            // Where the browser finds the machine's mail program by its name, one of the test's own stands in for it.
+            if (!opensuite.core.Os.WINDOWS && !opensuite.core.Os.MAC) Harness.test("a page that sends itself or a frame to a mailto: address starts no program", () -> {
+                java.nio.file.Path dir, started;
+                try {
+                    dir = java.nio.file.Files.createTempDirectory("opensuite-render-programs");
+                    started = dir.resolve("started.txt");
+                    for (String name : new String[] { "xdg-email", "xdg-open" }) {
+                        java.nio.file.Path program = dir.resolve(name);
+                        java.nio.file.Files.writeString(program, "#!/bin/sh\necho \"" + name + " $*\" >> '" + started + "'\n");
+                        if (!program.toFile().setExecutable(true)) throw new java.io.IOException("not executable: " + program);
+                    }
+                } catch (java.io.IOException e) { throw new AssertionError(e); }
+                String[] pages = {
+                        "<!doctype html><body><iframe src='mailto:frame@app.example'></iframe>",
+                        "<!doctype html><meta http-equiv=refresh content='0;url=mailto:page@app.example'><body>",
+                        "<!doctype html><body><script>location.href='news:app.example'</script>" };
+                // Left as it comes, the browser starts the program: only asked for, since it is the machine's own where the name is not looked up.
+                boolean[] ways = Boolean.getBoolean("opensuite.test.startsPrograms") ? new boolean[] { false, true } : new boolean[] { true };
+                RenderBrowser.programsFirst = dir.toString();
+                try {
+                    for (boolean spends : ways) {
+                        RenderBrowser.shutdown();
+                        RenderBrowser.spends = spends;
+                        for (String sends : pages) {
+                            RenderBrowser.Page shown = new RenderBrowser.Page(url, html(sends), 400, 1, false);
+                            shown.watch(shot -> { });
+                            render(shown, settings);
+                            pause(1_500);
+                            shown.cancel();
+                        }
+                        boolean any = java.nio.file.Files.exists(started);
+                        if (spends) Expect.isFalse(any, "with additional requests off or on, no request is made for such an address, and no program is started for it");
+                        else Expect.isTrue(any, "a browser left as it comes starts one");
+                        try { java.nio.file.Files.deleteIfExists(started); } catch (java.io.IOException e) { throw new AssertionError(e); }
+                    }
+                } finally {
+                    RenderBrowser.shutdown();
+                    RenderBrowser.spends = true;
+                    RenderBrowser.programsFirst = null;
                 }
             });
 
