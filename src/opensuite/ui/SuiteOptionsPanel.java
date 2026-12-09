@@ -25,7 +25,7 @@ public class SuiteOptionsPanel extends JPanel {
                 ctx.settings().getBool("http.unpackGzip", true));
         unpack.addActionListener(e -> ctx.settings().setBool("http.unpackGzip", unpack.isSelected()));
         JCheckBox allowRemote = Ui.check("allow the renderer to make HTTP requests (for images, etc.)",
-                ctx.settings().getBool("render.allowHttp", false));
+                ctx.settings().getBool("render.allowHttp", true));
         allowRemote.addActionListener(e -> ctx.settings().setBool("render.allowHttp", allowRemote.isSelected()));
         page.section("HTTP", unpack, allowRemote);
 
