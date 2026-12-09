@@ -89,6 +89,9 @@ public final class BrowserFlags {
         "CrossOriginEmbedderPolicy",
     };
 
+    /** The features every browser the suite starts has off, so that a page is opened at the scheme it was given. */
+    public static List<String> navigationFeatures() { return List.of(NAVIGATION_FEATURES); }
+
     /**
      * The flags to add for a testing browser.
      *
