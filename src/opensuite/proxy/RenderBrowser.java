@@ -1209,6 +1209,10 @@ public final class RenderBrowser {
         cmd.add("--force-color-profile=srgb");
         // No window of its own: a page is opened for each response and closed after it.
         cmd.add("--no-startup-window");
+        // With no window on a screen the browser may count a page as covered, stop drawing it and slow its scripts.
+        // A page here is always one being looked at: it is drawn, and runs, as one in front would be.
+        cmd.add("--disable-backgrounding-occluded-windows");
+        cmd.add("--disable-renderer-backgrounding");
         List<String> off = new ArrayList<>(BrowserFlags.navigationFeatures());
         // A renderer kept ready for the next page would stand idle between one response and the next.
         off.addAll(List.of("SpareRendererForSitePerProcess", "MediaRouter", "DialMediaRouteProvider", "OptimizationHints",

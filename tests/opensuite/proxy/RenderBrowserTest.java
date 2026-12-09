@@ -398,6 +398,8 @@ public final class RenderBrowserTest {
                     "given to it as it starts");
             Expect.isTrue(cmd.contains("--proxy-server=http://127.0.0.1:4321"), "its proxy is a port of this process");
             Expect.isTrue(cmd.contains("--proxy-bypass-list=<-loopback>"), "for this machine's addresses too");
+            Expect.isTrue(cmd.contains("--disable-backgrounding-occluded-windows") && cmd.contains("--disable-renderer-backgrounding"),
+                    "a page it counts as covered is drawn, and runs, all the same");
             Expect.isTrue(cmd.contains("--host-resolver-rules=MAP * ~NOTFOUND"), "and it resolves no name");
             Expect.isTrue(cmd.contains("--webrtc-ip-handling-policy=disable_non_proxied_udp"), "and a page's WebRTC has no address to send from");
             Expect.isTrue(cmd.contains("--headless=new"), "no window");
@@ -763,7 +765,8 @@ public final class RenderBrowserTest {
                 RenderBrowser.forget();
                 server.seen.clear();
                 String changing = "<body style='margin:0;background:#fff'><script>"
-                        + "setTimeout(function(){document.body.style.background='rgb(0,128,0)';fetch('/is-'+document.visibilityState).catch(function(){})},1500);"
+                        + "document.addEventListener('visibilitychange',function(){fetch('/became-'+document.visibilityState).catch(function(){})});"
+                        + "setTimeout(function(){document.body.style.background='rgb(0,128,0)';fetch('/changed').catch(function(){})},1500);"
                         + "setInterval(function(){fetch('/tick').catch(function(){})},100);</script>";
                 List<RenderBrowser.Shot> later = Collections.synchronizedList(new ArrayList<>());
                 RenderBrowser.Page watched = new RenderBrowser.Page(url, html(changing), 400, 1, true).watch(later::add);
@@ -774,8 +777,10 @@ public final class RenderBrowserTest {
                 boolean green = false;
                 for (long until = System.currentTimeMillis() + 8_000; !green && System.currentTimeMillis() < until; pause(100))
                     synchronized (later) { for (RenderBrowser.Shot shot : later) green |= colour(shot, 20, 20).equals(GREEN); }
-                Expect.isTrue(green, "a later picture shows what its script did since: " + later.size() + " pictures, and the page counts itself "
-                        + (server.seen.contains("/is-visible") ? "visible" : server.seen.contains("/is-hidden") ? "hidden" : "neither seen nor hidden yet"));
+                Expect.isTrue(green, "a later picture shows what its script did since: " + later.size() + " pictures, the page "
+                        + (server.seen.contains("/changed") ? "had changed" : "had not yet changed") + " and "
+                        + (server.seen.contains("/became-hidden") ? "had been hidden by the browser" : "had not been hidden")
+                        + ", after " + server.seen.stream().filter("/tick"::equals).count() + " of its requests");
                 Expect.isTrue(server.seen.contains("/tick"), "its scripts go on running, and asking: " + server.seen.size() + " requests");
                 RenderBrowser.idleMs = 0;
                 RenderBrowser.closeIfIdle();
