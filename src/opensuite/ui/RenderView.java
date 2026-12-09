@@ -147,11 +147,21 @@ final class RenderView extends JPanel {
         picture.set(null, 1);
     }
 
+    /** Whether there is anything to draw a page into, beside the scroll bar. */
+    boolean room() {
+        return body.getWidth() - pictureScroll.getVerticalScrollBar().getPreferredSize().width > 0 && body.getHeight() > 0;
+    }
+
     private void refresh() {
         if (response == null || !looking()) return;
         // Room is kept for the scroll bar, so that it does not push the page sideways.
         int width = body.getWidth() - pictureScroll.getVerticalScrollBar().getPreferredSize().width;
-        if (width <= 0 || body.getHeight() <= 0) { SwingUtilities.invokeLater(() -> { if (shown == null && body.getWidth() > 0) refresh(); }); return; }
+        if (width <= 0 || body.getHeight() <= 0) {
+            // Not laid out yet: looked at once more when it has been. A view that is laid out and still has no room
+            // is not asked again and again; it is drawn when its size changes.
+            SwingUtilities.invokeLater(() -> { if (shown == null && room()) refresh(); });
+            return;
+        }
         boolean fetch = settings != null && settings.getBool("render.allowHttp", true);
         boolean noSandbox = settings != null && settings.getBool(BrowserFlags.NO_SANDBOX, false);
         double scale = scale();

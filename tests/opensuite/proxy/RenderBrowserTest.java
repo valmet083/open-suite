@@ -323,6 +323,10 @@ public final class RenderBrowserTest {
             Expect.equal(RenderBrowser.moved(at, answer.apply(308, "file:///etc/passwd")), "file:///etc/passwd", "an address of another kind is given as it is, and is refused where it is asked about");
             Expect.equal(RenderBrowser.verdict("file:///etc/passwd", "Other", false, true, 0), RenderBrowser.Verdict.REFUSE, "as this one is");
             Expect.isNull(RenderBrowser.moved(at, answer.apply(200, "/x")), "a response that is not a redirect sends nowhere");
+            Expect.equal(RenderBrowser.moved("http://b.example", answer.apply(302, "c")), "http://b.example/c", "a name read against an address with nothing after its host stays on that host");
+            Expect.equal(RenderBrowser.moved("http://b.example?x=1", answer.apply(302, "c")), "http://b.example/c", "and against one with only a question after it");
+            Expect.equal(RenderBrowser.moved("http://b.example:8080", answer.apply(302, "?y=2")), "http://b.example:8080/?y=2", "and a question alone is put to its root");
+            Expect.equal(RenderBrowser.moved("http://b|.example", answer.apply(302, "c")), "http://b|.example/c", "the same for an address read the other way");
             Expect.isNull(RenderBrowser.moved(at, answer.apply(304, "/x")), "nor one that only says nothing changed");
             Expect.isNull(RenderBrowser.moved(at, answer.apply(302, null)), "nor a redirect that does not say where");
             Expect.equal(RenderBrowser.moved(at, answer.apply(302, "/r/x y.txt")), "http://app.example:8080/r/x%20y.txt", "a space in it is spelt out");

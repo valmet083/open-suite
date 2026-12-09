@@ -675,8 +675,24 @@ public final class RenderBrowser {
         if (hash >= 0) to = to.substring(0, hash);
         // A space in an address is sent spelt out.
         to = to.replace(" ", "%20");
+        at = rooted(at);
         try { return new java.net.URI(at).resolve(to).toString(); }
         catch (Exception e) { return against(at, to); }
+    }
+
+    /**
+     * An address with nothing after its host, given the "/" a browser reads it with. Without it
+     * {@link java.net.URI} puts a name read against "http://b.example" straight after the host: "http://b.examplec".
+     */
+    static String rooted(String at) {
+        int scheme = at.indexOf("://");
+        if (scheme < 0) return at;
+        for (int i = scheme + 3; i < at.length(); i++) {
+            char c = at.charAt(i);
+            if (c == '/') return at;
+            if (c == '?' || c == '#') return at.substring(0, i) + "/" + at.substring(i);
+        }
+        return at + "/";
     }
 
     /**
@@ -854,6 +870,15 @@ public final class RenderBrowser {
         t.setDaemon(true);
         return t;
     });
+    /**
+     * Looks for a browser that has stopped reading. On a thread of its own: a page being drawn holds the lock while
+     * it writes to the browser, and whatever waits for that lock waits as long as the browser is not closed.
+     */
+    private static final java.util.concurrent.ScheduledExecutorService DEAF = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "opensuite-render-deaf");
+        t.setDaemon(true);
+        return t;
+    });
     /** Hands on the pictures of pages that are watched, and lets go of the pages. */
     private static final java.util.concurrent.ScheduledExecutorService FRAMES = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "opensuite-render-frames");
@@ -862,7 +887,7 @@ public final class RenderBrowser {
     });
     static {
         IDLE.scheduleWithFixedDelay(RenderBrowser::closeIfIdle, 15, 15, TimeUnit.SECONDS);
-        IDLE.scheduleWithFixedDelay(RenderBrowser::closeIfDeaf, 10, 10, TimeUnit.SECONDS);
+        DEAF.scheduleWithFixedDelay(RenderBrowser::closeIfDeaf, 10, 10, TimeUnit.SECONDS);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             exiting = true;
             shutdown();
